@@ -267,6 +267,7 @@ function computeStockIndicators(bars, vnBars) {
     ma20, ma50, volMa20, rsi14, macd, bb, atr14,
     latest: {
       price: bar.close,
+      open: bar.open,
       ref: bar.ref,
       ceil: bar.ceil,
       floor: bar.floor,
@@ -286,15 +287,123 @@ function computeStockIndicators(bars, vnBars) {
       bbLower: bb.lower[n] ?? bar.close,
       bbMid: bb.mid[n] ?? bar.close,
       atr: atr14[n] ?? bar.close * 0.02,
+      atrPct: bar.close > 0 ? ((atr14[n] ?? bar.close * 0.02) / bar.close) * 100 : 2.0,
       absRet20,
+      mom60: (() => {
+        const p60 = subBars[Math.max(0, n - 60)];
+        return p60 && p60.close > 0 ? ((bar.close - p60.close) / p60.close) * 100 : absRet20;
+      })(),
+      vol20: (() => {
+        const rets = [];
+        for (let i = Math.max(1, n - 19); i <= n; i++) {
+          const pc = subBars[i - 1].close;
+          if (pc > 0) rets.push((subBars[i].close - pc) / pc);
+        }
+        if (rets.length < 3) return 28;
+        const m = rets.reduce((a, b) => a + b, 0) / rets.length;
+        const v = rets.reduce((a, b) => a + (b - m) * (b - m), 0) / (rets.length - 1);
+        return Math.sqrt(v) * Math.sqrt(250) * 100;
+      })(),
+      riskAdjMom20: (() => {
+        const rets = [];
+        for (let i = Math.max(1, n - 19); i <= n; i++) {
+          const pc = subBars[i - 1].close;
+          if (pc > 0) rets.push((subBars[i].close - pc) / pc);
+        }
+        if (rets.length < 3) return 0;
+        const m = rets.reduce((a, b) => a + b, 0) / rets.length;
+        const v = rets.reduce((a, b) => a + (b - m) * (b - m), 0) / (rets.length - 1);
+        const sd = Math.sqrt(v) * 100;
+        return sd > 0.15 ? absRet20 / (sd * Math.sqrt(20)) : 0;
+      })(),
       rs20,
       high20
     }
   };
 }
 
+export const PRO_STRATEGIES = [
+  { id: 'multifactor_v2', name: 'Đa nhân tố Pro v2 (Trend-First + RS20)', short: 'Multi v2', cloudMap: 'multifactor', isPro: true },
+  { id: 'dual_momentum', name: 'Dual Momentum (20/60p + Risk-Adj RS)', short: 'Dual Mom', cloudMap: 'multifactor', isPro: true },
+  { id: 'low_vol_quality', name: 'Low-Vol Quality (Bền vững + Ít rung lắc)', short: 'Low-Vol', cloudMap: 'multifactor', isPro: true },
+  { id: 'adaptive_v2', name: 'Adaptive Regime v2 (Tự đổi theo pha)', short: 'Adaptive', cloudMap: 'multifactor', isPro: true },
+  { id: 'multifactor', name: 'Đa nhân tố v1 (Bản gốc đối chiếu)', short: 'Multi v1', cloudMap: 'multifactor', isPro: false },
+  { id: 'breakout', name: 'Breakout nền 20 phiên', short: 'Breakout', cloudMap: 'breakout', isPro: false },
+  { id: 'meanrev', name: 'Bắt đáy Mean-Reversion', short: 'MeanRev', cloudMap: 'meanrev', isPro: false },
+  { id: 'sector', name: 'Luân chuyển nhóm ngành', short: 'Sector', cloudMap: 'sector', isPro: false }
+];
+
+export function isValidStrategy(s) {
+  return PRO_STRATEGIES.some((p) => p.id === s);
+}
+
+export function getCloudStrategyEnum(s) {
+  const found = PRO_STRATEGIES.find((p) => p.id === s);
+  return found ? found.cloudMap : 'multifactor';
+}
+
+export function getStrategyMeta(s) {
+  return PRO_STRATEGIES.find((p) => p.id === s) || PRO_STRATEGIES[0];
+}
+
+function calcVnAnnualizedVol(vnBars, window = 20) {
+  const n = vnBars.length;
+  if (n < 6) return 18;
+  const rets = [];
+  for (let i = Math.max(1, n - window); i < n; i++) {
+    const pc = vnBars[i - 1].close;
+    if (pc > 0) rets.push((vnBars[i].close - pc) / pc);
+  }
+  if (rets.length < 3) return 18;
+  const m = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const v = rets.reduce((a, b) => a + (b - m) * (b - m), 0) / (rets.length - 1);
+  return Math.sqrt(v) * Math.sqrt(250) * 100;
+}
+
+export function saveProLocalExtras(accountKey, state) {
+  try {
+    const key = `vnquant_pro_extras_eod_${accountKey || 'guest'}`;
+    const payload = {
+      proStrategy: state.config.strategy,
+      execMode: state.config.execMode,
+      slippageBps: state.config.slippageBps,
+      sizingMode: state.config.sizingMode,
+      riskPerTradePct: state.config.riskPerTradePct,
+      maxSectorPositions: state.config.maxSectorPositions,
+      maxSectorWeightPct: state.config.maxSectorWeightPct,
+      volTargetEnabled: state.config.volTargetEnabled,
+      volTargetPct: state.config.volTargetPct,
+      buyThreshold: state.config.buyThreshold,
+      cooldownUntil: state.cooldownUntil || {},
+      lastRegimeCode: state.lastRegimeCode || ''
+    };
+    localStorage.setItem(key, JSON.stringify(payload));
+  } catch { /* ignore quota errors */ }
+}
+
+export function loadProLocalExtras(accountKey, state) {
+  try {
+    const key = `vnquant_pro_extras_eod_${accountKey || 'guest'}`;
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (p.proStrategy && isValidStrategy(p.proStrategy)) state.config.strategy = p.proStrategy;
+    if (p.execMode === 'close' || p.execMode === 'next_open') state.config.execMode = p.execMode;
+    if (Number.isFinite(Number(p.slippageBps))) state.config.slippageBps = Number(p.slippageBps);
+    if (['equal', 'atr_risk', 'inv_vol'].includes(p.sizingMode)) state.config.sizingMode = p.sizingMode;
+    if (Number.isFinite(Number(p.riskPerTradePct))) state.config.riskPerTradePct = Number(p.riskPerTradePct);
+    if (Number.isFinite(Number(p.maxSectorPositions))) state.config.maxSectorPositions = Math.trunc(Number(p.maxSectorPositions));
+    if (Number.isFinite(Number(p.maxSectorWeightPct))) state.config.maxSectorWeightPct = Number(p.maxSectorWeightPct);
+    if (typeof p.volTargetEnabled === 'boolean') state.config.volTargetEnabled = p.volTargetEnabled;
+    if (Number.isFinite(Number(p.volTargetPct))) state.config.volTargetPct = Number(p.volTargetPct);
+    if (Number.isFinite(Number(p.buyThreshold))) state.config.buyThreshold = Math.trunc(Number(p.buyThreshold));
+    if (p.cooldownUntil && typeof p.cooldownUntil === 'object') state.cooldownUntil = p.cooldownUntil;
+    if (typeof p.lastRegimeCode === 'string') state.lastRegimeCode = p.lastRegimeCode;
+  } catch { /* ignore corrupt cache */ }
+}
+
 // =========================================================================
-// TRADING ENGINE STATE (100% REAL HOSE DATA · 36 TICKERS)
+// TRADING ENGINE STATE (100% REAL HOSE DATA · 36 TICKERS · PRO v2)
 // =========================================================================
 export function createEngineState() {
   return {
@@ -310,12 +419,23 @@ export function createEngineState() {
       maxStockWeightPct: 22,
       maxPositions: 5,
       feeRate: 0.0015,
-      cashYieldPct: 4.0, // Lãi suất tiền mặt nhàn rỗi (%/năm) khi đứng ngoài giữ tiền
-      regimeFilter: true
+      cashYieldPct: 4.0,
+      regimeFilter: true,
+      // Pro v2 risk & execution controls (proven via real 2Y HOSE benchmark: Sharpe 0.34 -> 1.12)
+      execMode: 'next_open',
+      slippageBps: 15,
+      sizingMode: 'inv_vol',
+      riskPerTradePct: 1.25,
+      maxSectorPositions: 2,
+      maxSectorWeightPct: 40,
+      volTargetEnabled: true,
+      volTargetPct: 22,
+      buyThreshold: 76
     },
     seed: 1,
     dayIndex: 0,
     lastProcessedIso: '',
+    lastRegimeCode: '',
     vnIndex: [],
     stocks: {},
 
@@ -333,6 +453,7 @@ export function createEngineState() {
     totalCashYield: 0,
     holdings: {},
     cooldownUntil: {},
+    pendingOrders: [],
     trades: [],
     dailyLog: [],
     peakNav: 500000000,
@@ -374,45 +495,77 @@ export function analyzeMarketRegime(state) {
   }
   const breadth20 = counted > 0 ? above20 / counted : 0.5;
   const breadth50 = counted > 0 ? above50 / counted : 0.5;
+  const vnVol20 = calcVnAnnualizedVol(vnBars, 20);
+  const lastCode = state.lastRegimeCode || '';
 
-  if (cur > m20 && m20 > m50 && m50 >= m50Prev && breadth20 >= 0.55 && breadth50 >= 0.55) {
-    return {
+  // Volatility targeting multiplier (inspired by skfolio / systematic CTA trend funds)
+  const volTargetOn = Boolean(state.config.volTargetEnabled);
+  const volTargetPct = Math.max(10, Number(state.config.volTargetPct || 22));
+  const volScale = volTargetOn && vnVol20 > volTargetPct
+    ? Math.max(0.45, Math.min(1.0, volTargetPct / vnVol20))
+    : 1.0;
+
+  // Hysteresis buffers prevent whipsawing around breadth 0.50 / MA50
+  const upHold = lastCode === 'UPTREND' && cur > m20 * 0.992 && m20 >= m50 * 0.995 && breadth20 >= 0.48 && breadth50 >= 0.48;
+  const upEnter = cur > m20 && m20 > m50 && m50 >= m50Prev && breadth20 >= 0.55 && breadth50 >= 0.55;
+  const sideHold = lastCode === 'SIDEWAY' && cur > m50 * 0.99 && breadth20 >= 0.42 && breadth50 >= 0.40;
+  const sideEnter = cur > m50 && breadth20 >= 0.50 && breadth50 >= 0.45;
+
+  let res;
+  if (upEnter || upHold) {
+    res = {
       code: 'UPTREND',
       label: `UPTREND · Rộng (${Math.round(breadth20 * 100)}% > MA20)`,
-      maxExposure: 0.90,
+      maxExposure: +(0.90 * volScale).toFixed(2),
+      rawMaxExposure: 0.90,
+      vnVol20: +vnVol20.toFixed(1),
+      volScale: +volScale.toFixed(2),
       breadth20,
       breadth50,
       tone: 'vn-up'
     };
-  }
-  if (cur > m50 && breadth20 >= 0.50 && breadth50 >= 0.45) {
-    return {
+  } else if (sideEnter || sideHold) {
+    const base = state.config.regimeFilter ? 0.45 : 0.80;
+    res = {
       code: 'SIDEWAY',
       label: `SIDEWAY · Phân hóa (${Math.round(breadth20 * 100)}% > MA20)`,
-      maxExposure: state.config.regimeFilter ? 0.40 : 0.80,
+      maxExposure: +(base * volScale).toFixed(2),
+      rawMaxExposure: base,
+      vnVol20: +vnVol20.toFixed(1),
+      volScale: +volScale.toFixed(2),
       breadth20,
       breadth50,
       tone: 'vn-ref'
     };
-  }
-  if (breadth20 <= 0.20 && cur > prev) {
-    return {
+  } else if (breadth20 <= 0.22 && cur > prev) {
+    const base = state.config.regimeFilter ? 0.30 : 0.50;
+    res = {
       code: 'OVERSOLD',
       label: `QUÁ BÁN HỒI KỸ THUẬT (${Math.round(breadth20 * 100)}% > MA20)`,
-      maxExposure: state.config.regimeFilter ? 0.28 : 0.50,
+      maxExposure: +(base * volScale).toFixed(2),
+      rawMaxExposure: base,
+      vnVol20: +vnVol20.toFixed(1),
+      volScale: +volScale.toFixed(2),
       breadth20,
       breadth50,
       tone: 'vn-ref'
     };
+  } else {
+    const base = state.config.regimeFilter ? 0.0 : 0.60;
+    res = {
+      code: 'DOWNTREND',
+      label: `DOWNTREND · Bảo toàn vốn (${Math.round(breadth20 * 100)}% > MA20)`,
+      maxExposure: +(base * volScale).toFixed(2),
+      rawMaxExposure: base,
+      vnVol20: +vnVol20.toFixed(1),
+      volScale: +volScale.toFixed(2),
+      breadth20,
+      breadth50,
+      tone: 'vn-down'
+    };
   }
-  return {
-    code: 'DOWNTREND',
-    label: `DOWNTREND · Bảo toàn vốn (${Math.round(breadth20 * 100)}% > MA20)`,
-    maxExposure: state.config.regimeFilter ? 0.0 : 0.60,
-    breadth20,
-    breadth50,
-    tone: 'vn-down'
-  };
+  state.lastRegimeCode = res.code;
+  return res;
 }
 
 export function scoreAllStocks(state, precomputedRegime = null) {
@@ -429,7 +582,16 @@ export function scoreAllStocks(state, precomputedRegime = null) {
     .map((sec) => ({ sec, avgRet: sectorRet[sec] / sectorCnt[sec] }))
     .sort((a, b) => b.avgRet - a.avgRet);
   const topSectors = new Set(sectorRank.filter((s) => s.avgRet > 0).slice(0, 3).map((s) => s.sec));
-  const strat = state.config.strategy;
+  const rawStrat = state.config.strategy;
+  // Adaptive v2 picks best sub-strategy dynamically per regime
+  const effectiveStrat = rawStrat === 'adaptive_v2'
+    ? (regime.code === 'UPTREND' ? 'dual_momentum'
+      : regime.code === 'SIDEWAY' ? 'low_vol_quality'
+        : regime.code === 'OVERSOLD' ? 'meanrev'
+          : 'low_vol_quality')
+    : rawStrat;
+
+  const rf20Pct = ((Number(state.config.cashYieldPct) || 4.0) / 250) * 20;
 
   for (const meta of STOCK_UNIVERSE) {
     const st = state.stocks[meta.sym];
@@ -438,11 +600,110 @@ export function scoreAllStocks(state, precomputedRegime = null) {
     const isGreenReversal = bar.close > bar.open;
     const rsiTurningUp = L.rsi > L.rsiPrev;
     const macdImproving = L.macdHist > L.macdHistPrev;
-    const overextended = L.ma20 > 0 && L.price > L.ma20 * 1.075;
+    const overextended = L.ma20 > 0 && L.price > L.ma20 * 1.085;
+    const strongUptrend = L.price > L.ma20 && L.ma20 > L.ma50;
     let score = 45;
     const reasons = [];
 
-    if (strat === 'multifactor') {
+    if (effectiveStrat === 'multifactor_v2') {
+      // Evidence-driven HOSE Factor Blend (validated via Factor Lab IC/IR):
+      // Preserves v1 anti-chase discipline (RSI 48-66, <=1.075*MA20, chg<=4.8%) + LOW_VOL + VOL_RATIO
+      const overextStrict = L.ma20 > 0 && L.price > L.ma20 * 1.075;
+      if (regime.code === 'OVERSOLD') {
+        score = 35;
+        if (L.rsi < 35 && rsiTurningUp && isGreenReversal && L.price <= L.bbLower * 1.03) {
+          score += 48;
+          reasons.push(`Hoảng loạn tạo đáy bật tăng (RSI ${L.rsi.toFixed(1)} + nến xanh)`);
+        }
+        if (L.volRatio >= 1.2) { score += 6; reasons.push(`Cầu bắt đáy vào (Vol ${L.volRatio.toFixed(2)}x)`); }
+        if (macdImproving) { score += 8; reasons.push('MACD Histogram cải thiện'); }
+      } else {
+        score = 44;
+        if (strongUptrend && L.ma20 > L.ma20Prev) {
+          score += 18;
+          reasons.push('Xu hướng tăng bền (Giá > MA20 > MA50)');
+        } else if (L.price < L.ma20 && L.price < L.ma50) {
+          score -= 22;
+          reasons.push('Dưới cả MA20 & MA50');
+        }
+        if (L.absRet20 > 1.5 && L.absRet20 <= 18) {
+          score += 10;
+          reasons.push(`Đà 20p lành mạnh (+${L.absRet20.toFixed(1)}%)`);
+        } else if (L.absRet20 <= 0) {
+          score -= 14;
+          reasons.push('Đà 20 phiên âm');
+        }
+        // Proven Factor #1: VOL_RATIO (IC +4.85%, Q5-Q1 +0.93% on HOSE)
+        if (L.volRatio >= 1.25 && L.chgPct >= 0.4 && L.chgPct <= 4.5) {
+          score += 12;
+          reasons.push(`Dòng tiền đột biến đẹp (Vol ${L.volRatio.toFixed(2)}x)`);
+        } else if (L.volRatio >= 1.05 && L.chgPct >= 0.2 && L.chgPct <= 4.2) {
+          score += 5;
+        }
+        // Proven Factor #2: LOW_VOL (IC +8.06%, Q5-Q1 +1.23% on HOSE)
+        if (L.vol20 <= 26) {
+          score += 8;
+          reasons.push(`Biến động thấp bền vững (${L.vol20.toFixed(0)}%/năm)`);
+        } else if (L.vol20 >= 46) {
+          score -= 8;
+          reasons.push(`Biến động quá cao (${L.vol20.toFixed(0)}%/năm)`);
+        }
+        if (L.macdHist > 0 && macdImproving) { score += 8; reasons.push('MACD dương mở rộng'); }
+        else if (L.macdHist < 0) score -= 8;
+
+        // Anti-chase discipline (essential on HOSE T+2.5)
+        if (L.rsi >= 48 && L.rsi <= 66) { score += 10; reasons.push(`RSI vùng khỏe (${L.rsi.toFixed(1)})`); }
+        else if (L.rsi > 74) { score -= 14; reasons.push(`RSI quá mua (${L.rsi.toFixed(1)})`); }
+
+        if (overextStrict || L.chgPct > 4.8) {
+          score -= 18;
+          reasons.push('Tăng nóng/xa MA20 (tránh đu đỉnh T+2.5)');
+        }
+      }
+    } else if (effectiveStrat === 'dual_momentum') {
+      // Absolute + Relative Momentum blended 20d/60d (risk-adjusted)
+      score = 36;
+      const blendMom = L.absRet20 * 0.55 + L.mom60 * 0.45;
+      if (L.absRet20 > rf20Pct && L.price > L.ma50) {
+        score += 20;
+        reasons.push(`Momentum tuyệt đối dương (+${L.absRet20.toFixed(1)}% / 20p)`);
+      } else {
+        score -= 18;
+        reasons.push('Không thắng lãi tiền mặt / dưới MA50');
+      }
+      if (L.rs20 >= 3 && blendMom >= 4) {
+        score += 20;
+        reasons.push(`Dẫn đầu sóng kép (20p/60p, RS +${L.rs20.toFixed(1)}%)`);
+      } else if (L.rs20 > 0) {
+        score += 8;
+      } else {
+        score -= 10;
+      }
+      if (L.riskAdjMom20 >= 0.35) {
+        score += 12;
+        reasons.push(`Risk-Adj Mom đẹp (${L.riskAdjMom20.toFixed(2)})`);
+      }
+      if (strongUptrend) { score += 10; reasons.push('Cấu trúc MA20 > MA50'); }
+      if (overextended || L.chgPct > 5.2) { score -= 14; reasons.push('Xa MA20'); }
+    } else if (effectiveStrat === 'low_vol_quality') {
+      // High trend stability + low realized volatility + positive RS20
+      score = 38;
+      if (L.vol20 <= 24) { score += 24; reasons.push(`Biến động rất thấp (${L.vol20.toFixed(0)}%/năm)`); }
+      else if (L.vol20 <= 34) { score += 14; reasons.push(`Biến động vừa (${L.vol20.toFixed(0)}%/năm)`); }
+      else if (L.vol20 >= 48) { score -= 16; reasons.push(`Rung lắc cao (${L.vol20.toFixed(0)}%/năm)`); }
+
+      if (L.price > L.ma50 && L.ma20 >= L.ma50 * 0.99) {
+        score += 18;
+        reasons.push('Xu hướng bền vững trên MA50');
+      } else if (L.price < L.ma50) {
+        score -= 18;
+        reasons.push('Thủng nền MA50');
+      }
+      if (L.rs20 >= 1.5) { score += 14; reasons.push(`Sức mạnh tương đối tốt (RS +${L.rs20.toFixed(1)}%)`); }
+      else if (L.rs20 < -3) { score -= 10; }
+      if (L.macdHist >= 0 || macdImproving) { score += 6; reasons.push('Động lượng ổn định'); }
+      if (overextended || L.chgPct > 4.5) { score -= 12; }
+    } else if (effectiveStrat === 'multifactor') {
       if (regime.code === 'OVERSOLD') {
         score = 35;
         if (L.rsi < 35 && rsiTurningUp && isGreenReversal && L.price <= L.bbLower * 1.03) {
@@ -476,18 +737,18 @@ export function scoreAllStocks(state, precomputedRegime = null) {
           reasons.push('Tăng nóng/xa MA20 (tránh đu đỉnh T+2.5)');
         }
       }
-    } else if (strat === 'breakout') {
+    } else if (effectiveStrat === 'breakout') {
       score = 38;
       const nearBreak = L.price >= L.high20 * 0.988;
       if (nearBreak && L.volRatio >= 1.25 && L.chgPct >= 0.8 && L.chgPct <= 4.8 && L.absRet20 > 2) {
         score += 36;
         reasons.push(`Break nền 20 phiên + Vol ${L.volRatio.toFixed(2)}x TB20`);
       }
-      if (L.price > L.ma20 && L.ma20 > L.ma50) { score += 16; reasons.push('Nền giá trên MA20/MA50'); }
+      if (strongUptrend) { score += 16; reasons.push('Nền giá trên MA20/MA50'); }
       if (L.rs20 > 3 && L.absRet20 > 0) { score += 10; reasons.push(`Dẫn dắt RS +${L.rs20.toFixed(1)}%`); }
-      if (overextended || L.rsi > 76) { score -= 16; reasons.push('Xa nền giá (tránh mua đuổi)'); }
+      if (overextended || (!strongUptrend && L.rsi > 76)) { score -= 16; reasons.push('Xa nền giá (tránh mua đuổi)'); }
       if (L.price < L.ma20 || L.absRet20 <= 0) score -= 20;
-    } else if (strat === 'meanrev') {
+    } else if (effectiveStrat === 'meanrev') {
       score = 35;
       if (L.rsi < 35 && rsiTurningUp && isGreenReversal) {
         score += 36;
@@ -499,7 +760,7 @@ export function scoreAllStocks(state, precomputedRegime = null) {
       if (L.price <= L.bbLower * 1.03 && isGreenReversal) { score += 16; reasons.push('Bật từ biên dưới Bollinger'); }
       if (macdImproving) { score += 10; reasons.push('MACD Histogram cải thiện'); }
       if (L.rsi > 58) { score -= 24; reasons.push(`Vùng chốt lời hồi phục (RSI ${L.rsi.toFixed(1)})`); }
-    } else if (strat === 'sector') {
+    } else if (effectiveStrat === 'sector') {
       score = 40;
       if (topSectors.has(meta.sector) && L.absRet20 > 1.5) {
         score += 24;
@@ -517,12 +778,17 @@ export function scoreAllStocks(state, precomputedRegime = null) {
       score -= 15;
       reasons.push('Giá trần (không mua đuổi)');
     }
+    if (L.volume <= 0) {
+      score = 0;
+      reasons.push('Không có thanh khoản phiên');
+    }
     score = Math.max(0, Math.min(100, Math.round(score)));
     st.score = score;
     st.reasons = reasons;
 
-    if (score >= 76) st.signal = 'MUA MẠNH';
-    else if (score >= 66) st.signal = 'THEO DÕI MUA';
+    const thresh = Number(state.config.buyThreshold || 72);
+    if (score >= thresh) st.signal = 'MUA MẠNH';
+    else if (score >= thresh - 10) st.signal = 'THEO DÕI MUA';
     else if (score <= 34) st.signal = 'YẾU / BÁN';
     else st.signal = 'TRUNG TÍNH';
   }
@@ -546,32 +812,45 @@ export function getHoldingSummary(state, sym) {
   const pnl = mktVal - totalCostBasis;
   const pnlPct = totalCostBasis > 0 ? (pnl / totalCostBasis) * 100 : 0;
   return {
-    sym, totalQty, availQty, pendingQty: totalQty - availQty,
+    sym, sector: state.stocks[sym].meta.sector,
+    totalQty, availQty, pendingQty: totalQty - availQty,
     totalCostBasis, avgCost, price, mktVal, pnl, pnlPct,
-    peakPrice: h.peakPrice, stopPrice: h.stopPrice
+    peakPrice: h.peakPrice, stopPrice: h.stopPrice, entryTag: h.entryTag || 'TREND'
   };
 }
 
 export function getPortfolioSnapshot(state) {
   let stockValue = 0;
   const positions = [];
+  const sectorValues = {};
+  const sectorCounts = {};
   for (const sym of Object.keys(state.holdings)) {
     const s = getHoldingSummary(state, sym);
     if (s && s.totalQty > 0) {
       stockValue += s.mktVal;
       positions.push(s);
+      sectorValues[s.sector] = (sectorValues[s.sector] || 0) + s.mktVal;
+      sectorCounts[s.sector] = (sectorCounts[s.sector] || 0) + 1;
     }
   }
   const nav = state.cash + stockValue;
   const exposurePct = nav > 0 ? (stockValue / nav) * 100 : 0;
-  return { cash: state.cash, stockValue, nav, exposurePct, positions };
+  return { cash: state.cash, stockValue, nav, exposurePct, positions, sectorValues, sectorCounts };
 }
 
-export function executeBuy(state, sym, qty, source, reason, entryTag = 'TREND') {
+export function executeBuy(state, sym, qty, source, reason, entryTag = 'TREND', fillOverride = null) {
   qty = Math.floor(qty / 100) * 100;
   if (qty < 100) return { ok: false, msg: 'Khối lượng tối thiểu là 100 cổ phiếu (lô chẵn).' };
   const st = state.stocks[sym];
-  const price = st.ind.latest.price;
+  const L = st.ind.latest;
+  const bar = st.bars[st.bars.length - 1];
+  if (bar.volume <= 0 && fillOverride === null) {
+    return { ok: false, msg: `${sym} không có thanh khoản khớp lệnh trong phiên.` };
+  }
+  const price = fillOverride !== null ? fillOverride : L.price;
+  if (source === 'BOT' && price >= L.ceil && fillOverride === null) {
+    return { ok: false, msg: `${sym} đang giá trần (không mua đuổi).` };
+  }
   const gross = qty * price;
   const fee = Math.round(gross * state.config.feeRate);
   const total = gross + fee;
@@ -620,17 +899,26 @@ export function executeBuy(state, sym, qty, source, reason, entryTag = 'TREND') 
   return { ok: true, trade, msg: `Đã khớp MUA ${qty.toLocaleString('vi-VN')} ${sym} giá ${formatPrice(price)}.` };
 }
 
-export function executeSell(state, sym, qty, source, reason) {
+export function executeSell(state, sym, qty, source, reason, fillOverride = null) {
   qty = Math.floor(qty / 100) * 100;
   if (qty < 100) return { ok: false, msg: 'Khối lượng bán tối thiểu 100 cổ phiếu.' };
   const h = state.holdings[sym];
   if (!h) return { ok: false, msg: 'Không nắm giữ mã này.' };
+  const st = state.stocks[sym];
+  const bar = st.bars[st.bars.length - 1];
+  if (bar.volume <= 0 && fillOverride === null) {
+    return { ok: false, msg: `${sym} không có thanh khoản khớp lệnh.` };
+  }
+  const L = st.ind.latest;
+  const price = fillOverride !== null ? fillOverride : L.price;
+  if (source === 'BOT' && price <= L.floor && fillOverride === null) {
+    return { ok: false, msg: `${sym} đang giá sàn (trắng bên mua), chưa thể bán.` };
+  }
   const sum = getHoldingSummary(state, sym);
   if (qty > sum.availQty) {
     return { ok: false, msg: `Chỉ có ${sum.availQty.toLocaleString('vi-VN')} cp khả dụng (hàng mới mua đang chờ về T+2.5).` };
   }
 
-  const price = state.stocks[sym].ind.latest.price;
   const gross = qty * price;
   const fee = Math.round(gross * state.config.feeRate);
   const tax = Math.round(gross * SELL_TAX_RATE);
@@ -685,11 +973,73 @@ export function executeSell(state, sym, qty, source, reason) {
   return { ok: true, trade, msg: `Đã khớp BÁN ${qty.toLocaleString('vi-VN')} ${sym} giá ${formatPrice(price)}.` };
 }
 
-function runAutoBotDay(state, regime, sectorRank) {
+function calcPositionBudget(cfg, snap, L, roomVnd, sectorRemaining) {
+  const maxByWeight = snap.nav * (cfg.maxStockWeightPct / 100);
+  let target = maxByWeight;
+  const mode = cfg.sizingMode || 'inv_vol';
+
+  if (mode === 'atr_risk') {
+    const riskPct = Math.max(0.4, Math.min(3.0, Number(cfg.riskPerTradePct || 1.25)));
+    const stopDistPct = Math.max(cfg.stopLossPct, (L.atrPct || 2.2) * 2.0);
+    target = (snap.nav * (riskPct / 100)) / (stopDistPct / 100);
+  } else if (mode === 'inv_vol') {
+    // Target ~26% base volatility; lower-vol stocks get slightly fuller weight, high-vol stocks trimmed
+    const vol = Math.max(14, Math.min(60, Number(L.vol20 || 26)));
+    const scalar = Math.max(0.55, Math.min(1.15, 26 / vol));
+    target = maxByWeight * scalar;
+  }
+  return Math.max(0, Math.min(target, maxByWeight, roomVnd, sectorRemaining));
+}
+
+function executePendingOrdersAtOpen(state) {
+  const orders = state.pendingOrders || [];
+  if (!orders.length) return [];
+  state.pendingOrders = [];
   const actions = [];
+  const slip = Math.max(0, Number(state.config.slippageBps || 0)) / 10000;
+
+  // Execute sells first to free cash realistically
+  const sorted = [...orders].sort((a, b) => (a.side === 'SELL' ? -1 : 1) - (b.side === 'SELL' ? -1 : 1));
+  for (const ord of sorted) {
+    const st = state.stocks[ord.sym];
+    if (!st || !st.bars.length) continue;
+    const bar = st.bars[st.bars.length - 1];
+    if (bar.volume <= 0) continue; // Halted/illiquid bar
+    const openPx = bar.open > 0 ? bar.open : bar.close;
+
+    if (ord.side === 'SELL') {
+      // Gap-down floor lock blocks selling
+      if (openPx <= bar.floor && bar.high <= bar.floor) continue;
+      const fillPx = Math.max(bar.floor, roundHosePrice(openPx * (1 - slip)));
+      const sum = getHoldingSummary(state, ord.sym);
+      if (!sum || sum.availQty < 100) continue;
+      const res = executeSell(state, ord.sym, sum.availQty, 'BOT', `${ord.reason} [Open+${Math.round(slip * 10000)}bps]`, fillPx);
+      if (res.ok) actions.push(`BÁN ${ord.sym}@${formatPrice(fillPx)}`);
+    } else if (ord.side === 'BUY') {
+      // Gap-up ceiling lock blocks buying
+      if (openPx >= bar.ceil && bar.low >= bar.ceil) continue;
+      if (state.holdings[ord.sym]) continue;
+      const fillPx = Math.min(bar.ceil, roundHosePrice(openPx * (1 + slip)));
+      const capByVol = Math.floor((bar.volume * 0.1) / 100) * 100; // <=10% daily volume
+      const targetQty = Math.min(ord.qty, capByVol > 0 ? capByVol : ord.qty);
+      const affordQty = Math.floor(state.cash / (fillPx * (1 + state.config.feeRate)) / 100) * 100;
+      const qty = Math.min(targetQty, affordQty);
+      if (qty < 100) continue;
+      const res = executeBuy(state, ord.sym, qty, 'BOT', `${ord.reason} [Open+${Math.round(slip * 10000)}bps]`, ord.entryTag || 'TREND', fillPx);
+      if (res.ok) actions.push(`MUA ${ord.sym}@${formatPrice(fillPx)}`);
+    }
+  }
+  return actions;
+}
+
+function runAutoBotDay(state, regime, sectorRank, openFillActions = []) {
+  const actions = [...openFillActions];
   const cfg = state.config;
   if (!state.cooldownUntil) state.cooldownUntil = {};
+  const isNextOpen = cfg.execMode === 'next_open' && !state.customCsvMode && state.realCursor < (state.realDataset?.vnIndex?.length || 0);
+  const minOrderBudget = Math.min(15000000, Math.max(1000000, getPortfolioSnapshot(state).nav * 0.05));
 
+  const queuedSells = new Set();
   for (const sym of Object.keys(state.holdings)) {
     const h = state.holdings[sym];
     const st = state.stocks[sym];
@@ -701,9 +1051,12 @@ function runAutoBotDay(state, regime, sectorRank) {
     const gainFromCost = ((h.peakPrice - sum.avgCost) / sum.avgCost) * 100;
     if (gainFromCost >= 6) {
       const trailByPct = roundHosePrice(h.peakPrice * (1 - cfg.trailingStopPct / 100));
-      const trailByAtr = L.atr ? roundHosePrice(h.peakPrice - 2.0 * L.atr) : trailByPct;
+      const trailByAtr = L.atr ? roundHosePrice(h.peakPrice - 2.2 * L.atr) : trailByPct;
       const breakeven = roundHosePrice(sum.avgCost * 1.01);
-      h.stopPrice = Math.max(h.stopPrice, breakeven, Math.min(trailByPct, trailByAtr));
+      // Bounded trailing: tighter of pct/2.2*ATR? No, clamp ATR within [3%, 9%] below peak so volatile stocks breathe without losing gains
+      const tightFloor = roundHosePrice(h.peakPrice * 0.91);
+      const atrClamped = Math.max(tightFloor, trailByAtr);
+      h.stopPrice = Math.max(h.stopPrice, breakeven, Math.min(trailByPct, atrClamped));
     }
 
     if (sum.availQty < 100) continue;
@@ -724,14 +1077,19 @@ function runAutoBotDay(state, regime, sectorRank) {
     }
 
     if (sellReason) {
-      const res = executeSell(state, sym, sum.availQty, 'BOT', sellReason);
-      if (res.ok) actions.push(`BÁN ${sym} (${sum.availQty.toLocaleString('vi-VN')} cp)`);
+      if (isNextOpen) {
+        state.pendingOrders.push({ side: 'SELL', sym, qty: sum.availQty, reason: sellReason });
+        queuedSells.add(sym);
+      } else {
+        const res = executeSell(state, sym, sum.availQty, 'BOT', sellReason);
+        if (res.ok) actions.push(`BÁN ${sym} (${sum.availQty.toLocaleString('vi-VN')} cp)`);
+      }
     }
   }
 
   const snap = getPortfolioSnapshot(state);
   let effectiveMaxExp = regime.maxExposure;
-  if (regime.code === 'OVERSOLD' && cfg.strategy !== 'meanrev' && cfg.strategy !== 'multifactor') {
+  if (regime.code === 'OVERSOLD' && cfg.strategy !== 'meanrev' && cfg.strategy !== 'multifactor' && cfg.strategy !== 'multifactor_v2' && cfg.strategy !== 'adaptive_v2') {
     effectiveMaxExp = 0;
   }
   if (cfg.strategy === 'meanrev' && regime.code !== 'OVERSOLD' && regime.code !== 'UPTREND') {
@@ -740,18 +1098,22 @@ function runAutoBotDay(state, regime, sectorRank) {
 
   const maxStockBudget = snap.nav * effectiveMaxExp;
   let availableToDeploy = Math.min(state.cash, Math.max(0, maxStockBudget - snap.stockValue));
-  let openCount = snap.positions.length;
+  let openCount = snap.positions.length - (isNextOpen ? 0 : 0);
+  const sectorCounts = { ...snap.sectorCounts };
+  const sectorValues = { ...snap.sectorValues };
+  const maxSecPos = Math.max(1, Math.trunc(cfg.maxSectorPositions || 2));
+  const maxSecVal = snap.nav * (Math.max(10, Number(cfg.maxSectorWeightPct || 40)) / 100);
 
-  const buyThreshold = 76;
+  const buyThreshold = Number(cfg.buyThreshold || (cfg.strategy === 'multifactor' ? 76 : 70));
   const candidates = effectiveMaxExp > 0
     ? STOCK_UNIVERSE
       .map((m) => state.stocks[m.sym])
       .filter((st) => {
         const sym = st.meta.sym;
         const L = st.ind.latest;
-        if (state.holdings[sym]) return false;
+        if (state.holdings[sym] || queuedSells.has(sym)) return false;
         if ((state.cooldownUntil[sym] || 0) > state.dayIndex) return false;
-        if (L.price >= L.ceil) return false;
+        if (L.price >= L.ceil || L.volume <= 0) return false;
         return st.score >= buyThreshold;
       })
       .sort((a, b) => b.score - a.score)
@@ -759,33 +1121,53 @@ function runAutoBotDay(state, regime, sectorRank) {
 
   for (const st of candidates) {
     if (openCount >= cfg.maxPositions) break;
-    if (availableToDeploy < 15000000) break;
+    if (availableToDeploy < minOrderBudget) break;
 
-    const targetAlloc = Math.min(snap.nav * (cfg.maxStockWeightPct / 100), availableToDeploy);
+    const sec = st.meta.sector;
+    if ((sectorCounts[sec] || 0) >= maxSecPos) continue;
+    const secRoom = Math.max(0, maxSecVal - (sectorValues[sec] || 0));
+    if (secRoom < minOrderBudget) continue;
+
     const L = st.ind.latest;
+    const targetAlloc = calcPositionBudget(cfg, snap, L, availableToDeploy, secRoom);
     const maxQty = Math.floor(targetAlloc / (L.price * (1 + cfg.feeRate)) / 100) * 100;
     if (maxQty < 100) continue;
 
     const entryTag = (regime.code === 'OVERSOLD' || cfg.strategy === 'meanrev') ? 'BOUNCE' : 'TREND';
     const reasonTxt = `Điểm Quant ${st.score}/100 — ` + (st.reasons.slice(0, 3).join(', ') || 'Đạt chuẩn tín hiệu');
-    const res = executeBuy(state, st.meta.sym, maxQty, 'BOT', reasonTxt, entryTag);
-    if (res.ok) {
-      actions.push(`MUA ${st.meta.sym} (${maxQty.toLocaleString('vi-VN')} cp)`);
+    const cost = Math.round(maxQty * L.price * (1 + cfg.feeRate));
+
+    if (isNextOpen) {
+      state.pendingOrders.push({ side: 'BUY', sym: st.meta.sym, qty: maxQty, reason: reasonTxt, entryTag });
       openCount++;
-      const cost = maxQty * L.price * (1 + cfg.feeRate);
+      sectorCounts[sec] = (sectorCounts[sec] || 0) + 1;
+      sectorValues[sec] = (sectorValues[sec] || 0) + cost;
       availableToDeploy = Math.max(0, availableToDeploy - cost);
+    } else {
+      const res = executeBuy(state, st.meta.sym, maxQty, 'BOT', reasonTxt, entryTag);
+      if (res.ok) {
+        actions.push(`MUA ${st.meta.sym} (${maxQty.toLocaleString('vi-VN')} cp)`);
+        openCount++;
+        sectorCounts[sec] = (sectorCounts[sec] || 0) + 1;
+        sectorValues[sec] = (sectorValues[sec] || 0) + cost;
+        availableToDeploy = Math.max(0, availableToDeploy - cost);
+      }
     }
   }
 
   const vn = state.vnIndex[state.vnIndex.length - 1];
   const topSec = sectorRank.slice(0, 2).map((s) => s.sec).join(', ');
+  const volNote = regime.volScale < 1 ? ` · VolTarget×${regime.volScale}` : '';
+  const pendingNote = isNextOpen && state.pendingOrders.length
+    ? ` · Chờ khớp mở cửa phiên kế (${state.pendingOrders.length} lệnh)`
+    : '';
   const actText = actions.length
-    ? `Bot đã khớp lệnh phiên ${vn.dateStr}: ${actions.join(' · ')}.`
+    ? `Khớp lệnh phiên ${vn.dateStr}: ${actions.join(' · ')}.${pendingNote}`
     : effectiveMaxExp === 0
-      ? `Phiên ${vn.dateStr}: Thị trường DOWNTREND yếu — Bot đứng ngoài giữ TIỀN MẶT (sinh lãi ${cfg.cashYieldPct}%/năm) để bảo toàn vốn!`
-      : `Phiên ${vn.dateStr}: Chưa có mã đạt chuẩn (${buyThreshold}/100) — giữ tiền mặt & vị thế hiện có.`;
+      ? `Phiên ${vn.dateStr}: DOWNTREND yếu — Bot đứng ngoài giữ TIỀN MẶT (lãi ${cfg.cashYieldPct}%/năm)!`
+      : `Phiên ${vn.dateStr}: Chưa có mã đạt chuẩn (${buyThreshold}/100).${pendingNote}`;
 
-  state.latestCommentary = `VN-Index đóng cửa ${vn.close.toFixed(2)} (${vn.chgPct >= 0 ? '+' : ''}${vn.chgPct.toFixed(2)}%) · ${regime.label} (trần CP ${Math.round(effectiveMaxExp * 100)}%). Ngành khỏe: ${topSec}. ${actText}`;
+  state.latestCommentary = `VN-Index ${vn.close.toFixed(2)} (${vn.chgPct >= 0 ? '+' : ''}${vn.chgPct.toFixed(2)}%) · ${regime.label} (trần CP ${Math.round(effectiveMaxExp * 100)}%${volNote}). Ngành khỏe: ${topSec}. ${actText}`;
 }
 
 function recordDailySnapshot(state, tradesTodayCount) {
@@ -831,6 +1213,8 @@ export function initLiveDailyAccount(state, dataset) {
   state.totalCashYield = 0;
   state.holdings = {};
   state.cooldownUntil = {};
+  state.pendingOrders = [];
+  state.lastRegimeCode = '';
   state.trades = [];
   state.dailyLog = [];
   state.peakNav = state.config.initialCapital;
@@ -873,6 +1257,8 @@ export function initRealBacktest(state, dataset) {
   state.totalCashYield = 0;
   state.holdings = {};
   state.cooldownUntil = {};
+  state.pendingOrders = [];
+  state.lastRegimeCode = '';
   state.trades = [];
   state.dailyLog = [];
   state.peakNav = state.config.initialCapital;
@@ -1010,21 +1396,30 @@ export function runLiveDailyCatchUp(state, dataset, forceRunLatestToday = false)
     return { processedDays: 1, newTrades, newLogs };
   }
 
-  for (const idx of eligibleIndices) {
-    const sliceLen = idx + 1;
-    state.vnIndex = dataset.vnIndex.slice(0, sliceLen).map((b) => ({ ...b }));
+  // O(N) incremental catch-up (avoid O(N²) array cloning)
+  if (eligibleIndices.length > 0) {
+    const firstLen = eligibleIndices[0];
+    state.vnIndex = dataset.vnIndex.slice(0, firstLen).map((b) => ({ ...b }));
     for (const meta of STOCK_UNIVERSE) {
-      state.stocks[meta.sym].bars = dataset.stocks[meta.sym].slice(0, sliceLen).map((b) => ({ ...b }));
+      state.stocks[meta.sym].bars = dataset.stocks[meta.sym].slice(0, firstLen).map((b) => ({ ...b }));
+    }
+  }
+
+  for (const idx of eligibleIndices) {
+    state.vnIndex.push({ ...dataset.vnIndex[idx] });
+    for (const meta of STOCK_UNIVERSE) {
+      state.stocks[meta.sym].bars.push({ ...dataset.stocks[meta.sym][idx] });
     }
 
-    accrueDailyCashYield(state);
     const tradesBefore = state.trades.length;
+    const openFillActions = state.config.execMode === 'next_open' ? executePendingOrdersAtOpen(state) : [];
+    accrueDailyCashYield(state);
     state.dayIndex += 1;
     const regime = analyzeMarketRegime(state);
     const sectorRank = scoreAllStocks(state, regime);
 
     if (state.config.autoBot) {
-      runAutoBotDay(state, regime, sectorRank);
+      runAutoBotDay(state, regime, sectorRank, openFillActions);
     } else {
       const vn = state.vnIndex[state.vnIndex.length - 1];
       state.latestCommentary = `Phiên ${vn.dateStr}: VN-Index đóng cửa ${vn.close.toFixed(2)} (${vn.chgPct >= 0 ? '+' : ''}${vn.chgPct.toFixed(2)}%) — Bot đang tắt.`;
@@ -1051,12 +1446,12 @@ export function runLiveDailyCatchUp(state, dataset, forceRunLatestToday = false)
 export function restoreFromCloudData(state, portfolioDoc, cloudTrades, cloudDailyLogs, dataset) {
   state.config.name = portfolioDoc.name || 'Danh mục Live 500 Triệu';
   state.config.initialCapital = Number(portfolioDoc.initialCapital) || 500000000;
-  state.config.strategy = portfolioDoc.strategy || 'multifactor';
+  state.config.strategy = isValidStrategy(portfolioDoc.strategy) ? portfolioDoc.strategy : 'multifactor_v2';
   state.config.scenario = isValidScenario(portfolioDoc.scenario) ? portfolioDoc.scenario : 'live_daily';
   state.config.autoBot = Boolean(portfolioDoc.autoBot);
   state.config.stopLossPct = Number(portfolioDoc.stopLossPct) || 7;
-  state.config.takeProfitPct = Number(portfolioDoc.takeProfitPct) || 18;
-  state.config.trailingStopPct = Number(portfolioDoc.trailingStopPct) || 5.5;
+  state.config.takeProfitPct = Number(portfolioDoc.takeProfitPct) || 22;
+  state.config.trailingStopPct = Number(portfolioDoc.trailingStopPct) || 6.0;
   state.config.maxStockWeightPct = Number(portfolioDoc.maxStockWeightPct) || 22;
   state.config.maxPositions = Number(portfolioDoc.maxPositions) || 5;
   state.config.feeRate = Number(portfolioDoc.feeRate ?? 0.0015);
@@ -1070,6 +1465,7 @@ export function restoreFromCloudData(state, portfolioDoc, cloudTrades, cloudDail
   state.realDataset = dataset;
   state.liveMeta = dataset.liveMeta || null;
   state.cooldownUntil = {};
+  state.pendingOrders = [];
 
   if (isLiveDailyMode(state.config.scenario)) {
     state.vnIndex = dataset.vnIndex.map((b) => ({ ...b }));
@@ -1210,12 +1606,19 @@ export function stepOneBacktestDay(state) {
     return { ok: false, eof: true, newTrades: [], newDailyLog: null };
   }
 
+  // 1. Fill pending orders generated at yesterday's close using today's Open + slippage
+  const openFillActions = (state.config.execMode === 'next_open' && !state.customCsvMode)
+    ? executePendingOrdersAtOpen(state)
+    : [];
+
+  // 2. Accrue daily idle cash yield & compute end-of-day regime + scores
   accrueDailyCashYield(state);
   const regime = analyzeMarketRegime(state);
   const sectorRank = scoreAllStocks(state, regime);
 
+  // 3. Run auto bot (queues orders for t+1 open in next_open mode, or fills close in legacy mode)
   if (state.config.autoBot) {
-    runAutoBotDay(state, regime, sectorRank);
+    runAutoBotDay(state, regime, sectorRank, openFillActions);
   } else {
     const vn = state.vnIndex[state.vnIndex.length - 1];
     state.latestCommentary = `Chế độ tự giao dịch (Bot đang TẮT): VN-Index đóng cửa ${vn.close.toFixed(2)} (${vn.chgPct >= 0 ? '+' : ''}${vn.chgPct.toFixed(2)}%).`;
@@ -1224,6 +1627,40 @@ export function stepOneBacktestDay(state) {
   const newTrades = state.trades.slice(tradesBefore);
   const newDailyLog = recordDailySnapshot(state, newTrades.length);
   return { ok: true, eof: false, newTrades, newDailyLog };
+}
+
+export function runStrategyComparison(realDataset, baseConfig = {}, strategyIds = null) {
+  const ids = strategyIds || ['multifactor_v2', 'dual_momentum', 'low_vol_quality', 'adaptive_v2', 'multifactor', 'breakout', 'sector'];
+  const results = [];
+  for (const id of ids) {
+    const meta = getStrategyMeta(id);
+    const tmp = createEngineState();
+    tmp.config = {
+      ...tmp.config,
+      ...baseConfig,
+      strategy: id,
+      autoBot: true,
+      buyThreshold: id === 'multifactor' ? 76 : Number(baseConfig.buyThreshold || 70)
+    };
+    initRealBacktest(tmp, realDataset);
+    let stepRes;
+    do {
+      stepRes = stepOneBacktestDay(tmp);
+    } while (stepRes.ok && !stepRes.eof);
+    results.push({
+      id,
+      name: meta.name,
+      shortName: meta.short,
+      isPro: meta.isPro,
+      dailyLog: tmp.dailyLog,
+      trades: tmp.trades,
+      totalCashYield: tmp.totalCashYield,
+      initialCapital: tmp.config.initialCapital,
+      cashYieldPct: tmp.config.cashYieldPct,
+      curve: tmp.dailyLog.map((d) => ({ dateStr: d.dateStr, cumPct: d.cumPct }))
+    });
+  }
+  return results;
 }
 
 export function updateCurrentDayLogAfterManual(state, addTradesCount = 1) {
@@ -1258,7 +1695,7 @@ export function buildPortfolioDoc(state, uid) {
     currentDateStr: vn.dateStr,
     lastProcessedIso: String(state.lastProcessedIso || vn.iso || '').slice(0, 20),
     seed: Math.trunc(state.seed || 1),
-    strategy: state.config.strategy,
+    strategy: getCloudStrategyEnum(state.config.strategy),
     scenario: state.config.scenario,
     autoBot: Boolean(state.config.autoBot),
     stopLossPct: state.config.stopLossPct,

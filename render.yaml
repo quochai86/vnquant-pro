@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: vnquant-pro
+    runtime: node
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: npm install --no-package-lock && npm run build
+    startCommand: npm start
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0

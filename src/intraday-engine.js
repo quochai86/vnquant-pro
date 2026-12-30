@@ -137,6 +137,85 @@ export function applyIntradayFeed(state, payload) {
   evaluateIntradayMarket(state);
 }
 
+export function saveIntradayExtras(accountKey, state) {
+  try {
+    const key = `vnquant_pro_extras_live_${accountKey || 'guest'}`;
+    localStorage.setItem(key, JSON.stringify({
+      stopLossCooldown: state.stopLossCooldown || {},
+      tradedToday: state.tradedToday || {}
+    }));
+  } catch { /* ignore */ }
+}
+
+export function loadIntradayExtras(accountKey, state) {
+  try {
+    const key = `vnquant_pro_extras_live_${accountKey || 'guest'}`;
+    const raw = localStorage.getItem(key);
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (p.stopLossCooldown && typeof p.stopLossCooldown === 'object') state.stopLossCooldown = p.stopLossCooldown;
+    if (p.tradedToday && typeof p.tradedToday === 'object') state.tradedToday = p.tradedToday;
+  } catch { /* ignore */ }
+}
+
+function getElapsedTradingFraction(clock) {
+  // HOSE continuous session: 09:15-11:30 (135m) + 13:00-14:45 (105m) = 240m
+  const vnTime = clock?.vnTime || '';
+  if (!vnTime || !/^\d{2}:\d{2}/.test(vnTime)) return 1.0;
+  if (!clock?.isTradingLive) return 1.0;
+  const [hh, mm] = vnTime.split(':').map(Number);
+  const mins = hh * 60 + mm;
+  let elapsed = 240;
+  if (mins < 9 * 60 + 15) elapsed = 20;
+  else if (mins < 11 * 60 + 30) elapsed = mins - (9 * 60 + 15);
+  else if (mins < 13 * 60) elapsed = 135;
+  else if (mins < 14 * 60 + 45) elapsed = 135 + (mins - 13 * 60);
+  return Math.max(0.12, Math.min(1.0, elapsed / 240));
+}
+
+export function calcBookFillPrice(q, side, qty) {
+  if (!q) return { fillPrice: 0, slippageBps: 0, depthOk: true };
+  const refPx = side === 'BUY'
+    ? (q.ask1Vol > 0 && q.ask1 > 0 ? q.ask1 : q.lastPrice)
+    : (q.bid1Vol > 0 && q.bid1 > 0 ? q.bid1 : q.lastPrice);
+  const levels = side === 'BUY'
+    ? [
+      { p: q.ask1, v: q.ask1Vol },
+      { p: q.ask2, v: q.ask2Vol },
+      { p: q.ask3, v: q.ask3Vol }
+    ]
+    : [
+      { p: q.bid1, v: q.bid1Vol },
+      { p: q.bid2, v: q.bid2Vol },
+      { p: q.bid3, v: q.bid3Vol }
+    ];
+  const validLevels = levels.filter((lv) => lv.p > 0 && lv.v > 0);
+  if (!validLevels.length) {
+    return { fillPrice: refPx, slippageBps: 0, depthOk: true };
+  }
+  let rem = qty;
+  let totalCost = 0;
+  let filled = 0;
+  for (const lv of validLevels) {
+    const take = Math.min(rem, lv.v);
+    totalCost += take * lv.p;
+    filled += take;
+    rem -= take;
+    if (rem <= 0) break;
+  }
+  // Remainder beyond level 3 slips 1 tick conservatively
+  if (rem > 0) {
+    const lastLv = validLevels[validLevels.length - 1];
+    const slipTick = lastLv.p < 10000 ? 10 : lastLv.p < 50000 ? 50 : 100;
+    const estPx = side === 'BUY' ? Math.min(q.ceil || lastLv.p, lastLv.p + slipTick) : Math.max(q.floor || lastLv.p, lastLv.p - slipTick);
+    totalCost += rem * estPx;
+    filled += rem;
+  }
+  const fillPrice = filled > 0 ? Math.round(totalCost / filled) : refPx;
+  const slippageBps = refPx > 0 ? Math.round((Math.abs(fillPrice - refPx) / refPx) * 10000) : 0;
+  return { fillPrice, slippageBps, depthOk: rem === 0 };
+}
+
 export function evaluateIntradayMarket(state) {
   const vn = state.liveVnIndex;
   const vnChgPct = Number(vn?.chgPct || 0);
@@ -194,6 +273,9 @@ export function evaluateIntradayMarket(state) {
 
   state.regime = { code, label, maxExp, intradayBreadth, vnChgPct, up36, down36 };
 
+  // Time-normalized volume fraction (prevents penalizing morning entries)
+  const elapsedFrac = getElapsedTradingFraction(state.liveClock);
+
   // Score all 36 tickers combining Daily Technicals + Real-Time Order Book
   const scores = {};
   for (const meta of STOCK_UNIVERSE) {
@@ -201,13 +283,15 @@ export function evaluateIntradayMarket(state) {
     if (!q) continue;
     const ctx = state.dailyContext[meta.sym] || { ma20: q.ref, ma50: q.ref, rsi14: 50, ret20: 0, avgVol20: 1000000 };
 
-    // 1. Daily trend & structure (0..30)
+    // 1. Daily trend & structure (0..30) — Trend-First (no harsh RSI>70 penalty in uptrend!)
     let dailyScore = 10;
+    const strongUp = q.lastPrice > ctx.ma20 && ctx.ma20 >= ctx.ma50;
     if (q.lastPrice > ctx.ma20) dailyScore += 8;
     else dailyScore -= 4;
     if (ctx.ma20 >= ctx.ma50) dailyScore += 5;
-    if (ctx.rsi14 >= 45 && ctx.rsi14 <= 68) dailyScore += 5;
-    else if (ctx.rsi14 > 74) dailyScore -= 6;
+    if (ctx.rsi14 >= 45 && ctx.rsi14 <= 72) dailyScore += 5;
+    else if (ctx.rsi14 > 72 && strongUp) dailyScore += 3;
+    else if (ctx.rsi14 > 74 && !strongUp) dailyScore -= 6;
     if (ctx.ret20 > 1.5) dailyScore += 4;
     else if (ctx.ret20 < -5) dailyScore -= 5;
     dailyScore = Math.max(0, Math.min(30, dailyScore));
@@ -219,7 +303,7 @@ export function evaluateIntradayMarket(state) {
 
     if (q.chgPct >= 0.6 && q.chgPct <= 4.5) intraScore += 8;
     else if (q.chgPct > 0 && q.chgPct < 0.6) intraScore += 3;
-    else if (q.chgPct > 5.2) intraScore -= 7; // Avoid chasing near ceiling
+    else if (q.chgPct > 5.2) intraScore -= 7;
     else if (q.chgPct <= -1.2) intraScore -= 8;
     intraScore = Math.max(0, Math.min(25, intraScore));
 
@@ -234,17 +318,26 @@ export function evaluateIntradayMarket(state) {
       else obiScore = 2;
     }
 
-    // 4. Intraday Liquidity & Foreign Flow (0..20)
+    // 4. Projected Intraday Liquidity & Foreign Flow (0..20)
     let flowScore = 10;
-    const volRatio = ctx.avgVol20 > 0 ? q.volume / ctx.avgVol20 : 0;
-    if (volRatio >= 0.45) flowScore += 5;
-    else if (volRatio >= 0.2) flowScore += 2;
+    const rawVolRatio = ctx.avgVol20 > 0 ? q.volume / ctx.avgVol20 : 0;
+    const projVolRatio = rawVolRatio / elapsedFrac;
+    if (projVolRatio >= 1.25) flowScore += 5;
+    else if (projVolRatio >= 0.85) flowScore += 2;
+    else if (projVolRatio < 0.45 && elapsedFrac >= 0.35) flowScore -= 2;
     if (q.foreignNetVol > 20000) flowScore += 5;
     else if (q.foreignNetVol > 0) flowScore += 2;
     else if (q.foreignNetVol < -80000) flowScore -= 6;
     flowScore = Math.max(0, Math.min(20, flowScore));
 
     const total = Math.round(Math.max(0, Math.min(100, dailyScore + intraScore + obiScore + flowScore)));
+
+    // Market Context Tag (inspired by tw-trading-dashboard: tailwind / neutral / headwind)
+    const rsIntra = +(q.chgPct - vnChgPct).toFixed(2);
+    const aboveVwap = q.vwap > 0 ? q.lastPrice >= q.vwap : q.chgPct >= 0;
+    let contextTag = 'NEUTRAL';
+    if (vnChgPct >= 0.1 && rsIntra >= 0.3 && aboveVwap) contextTag = 'TAILWIND';
+    else if (vnChgPct <= -0.35 || (!aboveVwap && rsIntra < -0.5)) contextTag = 'HEADWIND';
 
     let signal = 'TRÁNH';
     let signalTone = 'muted';
@@ -254,7 +347,13 @@ export function evaluateIntradayMarket(state) {
     } else if (q.isFloorLocked) {
       signal = 'KHÓA SÀN';
       signalTone = 'floor';
-    } else if (total >= state.config.minBuyScore && maxExp > 0 && q.chgPct <= 5.0 && (!hasBook || q.obi >= 52)) {
+    } else if (
+      total >= state.config.minBuyScore &&
+      maxExp > 0 &&
+      q.chgPct >= -0.5 &&
+      q.chgPct <= 5.0 &&
+      (!hasBook || q.obi >= 52)
+    ) {
       signal = 'MUA NGAY';
       signalTone = 'up';
     } else if (total >= 54) {
@@ -271,7 +370,10 @@ export function evaluateIntradayMarket(state) {
       intraScore,
       obiScore,
       flowScore,
-      volRatio: +volRatio.toFixed(2),
+      volRatio: +projVolRatio.toFixed(2),
+      rawVolRatio: +rawVolRatio.toFixed(2),
+      rsIntra,
+      contextTag,
       signal,
       signalTone,
       ctx
@@ -291,7 +393,8 @@ export function getIntradayHoldingSummary(state, sym) {
   let earliestAvailIso = '';
   for (const l of lots) {
     totalQty += l.qty;
-    totalCost += l.qty * l.buyPrice;
+    const lotFee = l.buyFee !== undefined ? Number(l.buyFee) : Math.round(l.qty * l.buyPrice * state.config.feeRate);
+    totalCost += l.qty * l.buyPrice + lotFee;
     if (isLotAvailable(l, todayIso, state.config.strictTPlus)) {
       availQty += l.qty;
     } else if (!earliestAvailIso || l.availIso < earliestAvailIso) {
@@ -354,8 +457,8 @@ export function executeIntradayBuy(state, sym, qty, source, reason) {
   const lotQty = Math.floor(qty / 100) * 100;
   if (lotQty < 100) return { ok: false, msg: 'Khối lượng mua HOSE tối thiểu 100 cổ phiếu.' };
 
-  // Realistic market order buy fills at Best Ask (ask1), or lastPrice if order book is empty
-  const fillPrice = q.ask1Vol > 0 && q.ask1 > 0 ? q.ask1 : q.lastPrice;
+  // Depth-aware VWAP fill walking Ask 1–3
+  const { fillPrice, slippageBps } = calcBookFillPrice(q, 'BUY', lotQty);
   const gross = fillPrice * lotQty;
   const fee = Math.round(gross * state.config.feeRate);
   const totalOut = gross + fee;
@@ -373,6 +476,7 @@ export function executeIntradayBuy(state, sym, qty, source, reason) {
     sym,
     qty: lotQty,
     buyPrice: fillPrice,
+    buyFee: fee,
     boughtIso: todayIso,
     boughtTime: timeStr,
     availIso,
@@ -397,14 +501,14 @@ export function executeIntradayBuy(state, sym, qty, source, reason) {
     tax: 0,
     realizedPnL: null,
     realizedPct: null,
-    reason,
+    reason: slippageBps > 0 ? `${reason} [trượt giá ${slippageBps}bps]`.slice(0, 300) : reason,
     createdAt: new Date().toISOString()
   };
   state.trades.push(trade);
   return {
     ok: true,
     trade,
-    msg: `Khớp MUA ${lotQty.toLocaleString('vi-VN')} ${sym} @ ${formatPrice(fillPrice)} (giá Bán 1 live · ${timeStr}).`
+    msg: `Khớp MUA ${lotQty.toLocaleString('vi-VN')} ${sym} @ ${formatPrice(fillPrice)} (VWAP sổ lệnh · ${timeStr}).`
   };
 }
 
@@ -426,8 +530,8 @@ export function executeIntradaySell(state, sym, qty, source, reason) {
   const lotQty = Math.min(summary.availQty, Math.floor(qty / 100) * 100);
   if (lotQty < 100) return { ok: false, msg: 'Khối lượng bán tối thiểu 100 cổ phiếu.' };
 
-  // Realistic market order sell fills at Best Bid (bid1), or lastPrice if order book empty
-  const fillPrice = q.bid1Vol > 0 && q.bid1 > 0 ? q.bid1 : q.lastPrice;
+  // Depth-aware VWAP fill walking Bid 1–3
+  const { fillPrice, slippageBps } = calcBookFillPrice(q, 'SELL', lotQty);
   const todayIso = state.liveVnIndex?.iso || state.liveClock?.todayIso || new Date().toISOString().slice(0, 10);
   const dateStr = state.liveVnIndex?.dateStr || state.liveClock?.todayVN || todayIso;
   const timeStr = state.liveClock?.vnTime || new Date().toTimeString().slice(0, 8);
@@ -438,10 +542,13 @@ export function executeIntradaySell(state, sym, qty, source, reason) {
   for (const lot of state.holdings) {
     if (lot.sym === sym && remaining > 0 && isLotAvailable(lot, todayIso, state.config.strictTPlus)) {
       const take = Math.min(lot.qty, remaining);
-      costBasis += take * lot.buyPrice;
+      const ratio = take / lot.qty;
+      const storedFee = lot.buyFee !== undefined ? Number(lot.buyFee) : Math.round(lot.qty * lot.buyPrice * state.config.feeRate);
+      const takeFee = Math.round(storedFee * ratio);
+      costBasis += take * lot.buyPrice + takeFee;
       remaining -= take;
       if (lot.qty - take > 0) {
-        nextHoldings.push({ ...lot, qty: lot.qty - take });
+        nextHoldings.push({ ...lot, qty: lot.qty - take, buyFee: Math.max(0, storedFee - takeFee) });
       }
     } else {
       nextHoldings.push(lot);
@@ -455,7 +562,7 @@ export function executeIntradaySell(state, sym, qty, source, reason) {
   const netIn = gross - fee - tax;
   state.cash += netIn;
 
-  const realizedPnL = Math.round(netIn - costBasis * (1 + state.config.feeRate));
+  const realizedPnL = Math.round(netIn - costBasis);
   const realizedPct = costBasis > 0 ? +((realizedPnL / costBasis) * 100).toFixed(2) : 0;
 
   if (realizedPnL < 0) {
@@ -478,14 +585,14 @@ export function executeIntradaySell(state, sym, qty, source, reason) {
     tax,
     realizedPnL,
     realizedPct,
-    reason,
+    reason: slippageBps > 0 ? `${reason} [trượt giá ${slippageBps}bps]`.slice(0, 300) : reason,
     createdAt: new Date().toISOString()
   };
   state.trades.push(trade);
   return {
     ok: true,
     trade,
-    msg: `Khớp BÁN ${lotQty.toLocaleString('vi-VN')} ${sym} @ ${formatPrice(fillPrice)} (giá Mua 1 live · ${realizedPnL >= 0 ? '+' : ''}${formatVND(realizedPnL)}).`
+    msg: `Khớp BÁN ${lotQty.toLocaleString('vi-VN')} ${sym} @ ${formatPrice(fillPrice)} (VWAP Mua 1–3 · ${realizedPnL >= 0 ? '+' : ''}${formatVND(realizedPnL)}).`
   };
 }
 
@@ -573,7 +680,7 @@ export function runIntradayBotCycle(state, forceManualScan = false) {
   evaluateIntradayMarket(state);
   const actions = [];
 
-  // 1. INTRADAY RISK EXIT CHECK FOR AVAILABLE HOLDINGS
+  // 1. INTRADAY RISK EXIT CHECK FOR AVAILABLE HOLDINGS (with breakeven floor)
   const heldSyms = [...new Set(state.holdings.map((h) => h.sym))];
   for (const sym of heldSyms) {
     const sum = getIntradayHoldingSummary(state, sym);
@@ -582,14 +689,15 @@ export function runIntradayBotCycle(state, forceManualScan = false) {
 
     const pnlPct = sum.unrealizedPct;
     const dropFromPeak = sum.peakPrice > 0 ? ((sum.peakPrice - q.lastPrice) / sum.peakPrice) * 100 : 0;
+    const breakevenFloor = sum.avgPrice * 1.005;
 
     let sellReason = null;
     if (pnlPct <= -cfg.stopLossPct) {
       sellReason = `Cắt lỗ Intraday tự động (${pnlPct.toFixed(1)}% ≤ -${cfg.stopLossPct}%)`;
     } else if (pnlPct >= cfg.takeProfitPct) {
       sellReason = `Chốt lời Intraday mục tiêu (+${pnlPct.toFixed(1)}% ≥ +${cfg.takeProfitPct}%)`;
-    } else if (sum.peakPrice >= sum.avgPrice * 1.05 && dropFromPeak >= cfg.trailingStopPct) {
-      sellReason = `Trailing Stop Intraday (giảm ${dropFromPeak.toFixed(1)}% từ đỉnh ${formatPrice(sum.peakPrice)})`;
+    } else if (sum.peakPrice >= sum.avgPrice * 1.05 && (dropFromPeak >= cfg.trailingStopPct || q.lastPrice <= breakevenFloor)) {
+      sellReason = `Trailing Stop Intraday (bảo toàn lãi, giảm ${dropFromPeak.toFixed(1)}% từ đỉnh ${formatPrice(sum.peakPrice)})`;
     } else if (q.chgPct <= -2.8 && q.obi < 35 && q.lastPrice < (state.dailyContext[sym]?.ma20 || 0)) {
       sellReason = `Xả mạnh trong phiên (${q.chgPct.toFixed(1)}%, OBI ${q.obi}%, gãy MA20)`;
     }
@@ -604,9 +712,17 @@ export function runIntradayBotCycle(state, forceManualScan = false) {
     }
   }
 
-  // 2. INTRADAY ENTRY SCAN
+  // 2. INTRADAY ENTRY SCAN (with Sector Cap max 2 stocks/sector + dynamic min order)
   const snapNow = getIntradaySnapshot(state);
   const maxExp = state.regime.maxExp;
+  const minRoomVnd = Math.min(15000000, Math.max(1000000, snapNow.nav * 0.05));
+  const sectorMap = Object.fromEntries(STOCK_UNIVERSE.map((m) => [m.sym, m.sector]));
+  const sectorCounts = {};
+  for (const s of new Set(state.holdings.map((h) => h.sym))) {
+    const sec = sectorMap[s];
+    if (sec) sectorCounts[sec] = (sectorCounts[sec] || 0) + 1;
+  }
+
   if (maxExp > 0 && snapNow.exposurePct / 100 < maxExp - 0.04 && snapNow.positionsCount < cfg.maxPositions) {
     const heldSet = new Set(state.holdings.map((h) => h.sym));
     const candidates = Object.values(state.scores)
@@ -627,8 +743,9 @@ export function runIntradayBotCycle(state, forceManualScan = false) {
     for (const c of candidates) {
       const curSnap = getIntradaySnapshot(state);
       if (curSnap.positionsCount >= cfg.maxPositions) break;
+      if ((sectorCounts[c.sector] || 0) >= 2) continue;
       const roomVnd = Math.max(0, curSnap.nav * maxExp - curSnap.stockValue);
-      if (roomVnd < 15000000) break;
+      if (roomVnd < minRoomVnd) break;
 
       const q = state.liveQuotes[c.sym];
       const fillPrice = q.ask1Vol > 0 && q.ask1 > 0 ? q.ask1 : q.lastPrice;
@@ -636,14 +753,14 @@ export function runIntradayBotCycle(state, forceManualScan = false) {
       const qty = Math.floor(targetVnd / (fillPrice * (1 + cfg.feeRate)) / 100) * 100;
       if (qty < 100) continue;
 
-      const reason = `Điểm Intraday ${c.score}/100 · OBI ${q.obi}% · ${q.chgPct >= 0 ? '+' : ''}${q.chgPct.toFixed(2)}% vs tham chiếu`;
+      const reason = `Điểm ${c.score}/100 · ${c.contextTag} · OBI ${q.obi}% · ${q.chgPct >= 0 ? '+' : ''}${q.chgPct.toFixed(2)}%`;
       const res = executeIntradayBuy(state, c.sym, qty, 'BOT', reason);
       if (res.ok) {
         newTrades.push(res.trade);
+        sectorCounts[c.sector] = (sectorCounts[c.sector] || 0) + 1;
         actions.push(`MUA ${c.sym} @${formatPrice(res.trade.price)}`);
         pushRadarLog(state, 'up', `BOT MUA ${res.trade.qty.toLocaleString('vi-VN')} ${c.sym} @ ${formatPrice(res.trade.price)} — ${reason}`);
       }
-      // Limit to max 2 new buys per scan cycle to avoid bunching
       if (newTrades.filter((t) => t.side === 'BUY').length >= 2) break;
     }
   }
@@ -659,7 +776,7 @@ export function runIntradayBotCycle(state, forceManualScan = false) {
     pushRadarLog(state, 'muted', `Quét LIVE: ${state.regime.label} — đứng ngoài bảo toàn vốn (Top điểm: ${topCand}).`);
   } else {
     state.latestCommentary = `📡 Đang quét 36 mã LIVE · Top điểm: ${topCand}. Chưa có mã mới vượt chuẩn (${cfg.minBuyScore}/100 & OBI ≥ 52%).`;
-    pushRadarLog(state, 'info', `Quét LIVE xong — Top ứng viên: ${topCand} (chưa đạt ngưỡng ${cfg.minBuyScore}/100 hoặc đã đủ vị thế).`);
+    pushRadarLog(state, 'info', `Quét LIVE xong — Top ứng viên: ${topCand} (chưa đạt ngưỡng ${cfg.minBuyScore}/100 hoặc đã đủ vị thế/trần ngành).`);
   }
 
   return { ran: true, newTrades, note: state.latestCommentary };

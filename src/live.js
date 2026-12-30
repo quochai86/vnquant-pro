@@ -5,6 +5,7 @@ import {
   applyHistoryContext,
   applyIntradayFeed,
   evaluateIntradayMarket,
+  calcBookFillPrice,
   getIntradayHoldingSummary,
   getIntradaySnapshot,
   executeIntradayBuy,
@@ -16,10 +17,13 @@ import {
   serializeIntradayTradeDoc,
   serializeIntradaySnapshotDoc,
   restoreIntradayFromCloud,
+  saveIntradayExtras,
+  loadIntradayExtras,
   formatVND,
   formatShortVND,
   formatPrice
 } from './intraday-engine.js';
+import { renderIntradayChart } from './charts.js';
 import {
   auth,
   signInWithGoogle,
@@ -44,6 +48,7 @@ let lastSnapshotMs = 0;
 let feedTimer = null;
 let tickTimer = null;
 let isScanning = false;
+let intradayChartRef = null;
 
 function setSyncStatus(text, tone = 'muted') {
   const el = document.getElementById('sync-status');
@@ -62,6 +67,8 @@ function getPriceColorClass(price, ref, ceil, floor) {
 
 function saveGuestLocal() {
   try {
+    const accountKey = auth.currentUser?.uid || 'guest';
+    saveIntradayExtras(accountKey, state);
     const payload = {
       config: state.config,
       cash: state.cash,
@@ -71,6 +78,8 @@ function saveGuestLocal() {
       tradeIdCounter: state.tradeIdCounter,
       snapshotCounter: state.snapshotCounter,
       holdings: state.holdings,
+      stopLossCooldown: state.stopLossCooldown || {},
+      tradedToday: state.tradedToday || {},
       trades: state.trades.slice(-300),
       snapshots: state.snapshots.slice(-200)
     };
@@ -82,6 +91,7 @@ function saveGuestLocal() {
 
 function restoreGuestLocal() {
   try {
+    loadIntradayExtras('guest', state);
     const raw = localStorage.getItem(GUEST_STORAGE_KEY);
     if (!raw) return false;
     const p = JSON.parse(raw);
@@ -96,7 +106,8 @@ function restoreGuestLocal() {
     state.holdings = Array.isArray(p.holdings) ? p.holdings : [];
     state.trades = Array.isArray(p.trades) ? p.trades : [];
     state.snapshots = Array.isArray(p.snapshots) ? p.snapshots : [];
-    state.tradedToday = {};
+    state.stopLossCooldown = p.stopLossCooldown && typeof p.stopLossCooldown === 'object' ? p.stopLossCooldown : state.stopLossCooldown;
+    state.tradedToday = p.tradedToday && typeof p.tradedToday === 'object' ? p.tradedToday : {};
     for (const t of state.trades) {
       if (t.iso) state.tradedToday[t.sym] = t.iso;
     }
@@ -201,6 +212,11 @@ async function fetchIntradayLiveOnce() {
     prevPrices = oldMap;
 
     applyIntradayFeed(state, payload);
+    if (state.latestCommentary && state.latestCommentary.startsWith('Đang kết nối')) {
+      const vn = state.liveVnIndex;
+      const cl = state.liveClock;
+      state.latestCommentary = `✅ Đã kết nối sổ lệnh HOSE (${Object.keys(state.liveQuotes).length} mã · ${payload.provider || 'VPS/VNDirect'}) · ${cl?.phaseLabel || ''} · VN-Index ${vn?.close?.toFixed(2) || '--'} (${(vn?.chgPct || 0) >= 0 ? '+' : ''}${(vn?.chgPct || 0).toFixed(2)}%).`;
+    }
 
     // Record initial snapshot if none exists yet
     const nowMs = Date.now();
@@ -383,9 +399,7 @@ function renderManualTicketEst() {
     estEl.textContent = 'Đang tải giá sổ lệnh...';
     return;
   }
-  const fillPrice = manualSide === 'BUY'
-    ? (q.ask1Vol > 0 && q.ask1 > 0 ? q.ask1 : q.lastPrice)
-    : (q.bid1Vol > 0 && q.bid1 > 0 ? q.bid1 : q.lastPrice);
+  const { fillPrice, slippageBps } = calcBookFillPrice(q, manualSide, Math.max(100, qty));
   const gross = fillPrice * qty;
   const fee = Math.round(gross * state.config.feeRate);
   const tax = manualSide === 'SELL' ? Math.round(gross * 0.001) : 0;
@@ -393,7 +407,14 @@ function renderManualTicketEst() {
   const extra = manualSide === 'BUY'
     ? `Sức mua: ${formatShortVND(state.cash)}`
     : `Khả dụng: ${sum ? sum.availQty.toLocaleString('vi-VN') : 0} cp`;
-  estEl.textContent = `Khớp dự kiến @ ${formatPrice(fillPrice)} · Giá trị: ${formatVND(gross)} · Phí/thuế: ${formatVND(fee + tax)} · ${extra}`;
+  const slipNote = slippageBps > 0 ? ` (trượt ${slippageBps}bps)` : '';
+  estEl.textContent = `Khớp VWAP dự kiến @ ${formatPrice(fillPrice)}${slipNote} · GT: ${formatVND(gross)} · Phí/thuế: ${formatVND(fee + tax)} · ${extra}`;
+}
+
+function renderContextBadge(tag) {
+  if (tag === 'TAILWIND') return '<span class="ctx-tailwind">Thuận gió</span>';
+  if (tag === 'HEADWIND') return '<span class="ctx-headwind">Ngược gió</span>';
+  return '<span class="ctx-neutral">Trung tính</span>';
 }
 
 function renderRadarFeed() {
@@ -426,6 +447,7 @@ function renderTopIntraday() {
         <td><strong>${sc.sym}</strong> <span class="muted" style="font-size:10px;">${sc.sector}</span></td>
         <td class="text-right tabular-nums ${pCls}"><strong>${formatPrice(q.lastPrice)}</strong></td>
         <td class="text-right tabular-nums ${pCls}">${q.chgPct >= 0 ? '+' : ''}${q.chgPct.toFixed(2)}%</td>
+        <td>${renderContextBadge(sc.contextTag)}</td>
         <td>
           <div class="obi-wrap tabular-nums">
             <div class="obi-track"><div class="obi-fill" style="width:${q.obi}%"></div></div>
@@ -459,6 +481,8 @@ function renderFullLiveBoard() {
     const sigCls = sc?.signalTone === 'up' ? 'badge-up' : sc?.signalTone === 'ceil' ? 'badge-ceil' : sc?.signalTone === 'floor' ? 'badge-down' : 'muted';
     const nnCls = q.foreignNetVol > 0 ? 'vn-up' : q.foreignNetVol < 0 ? 'vn-down' : 'muted';
     const nnStr = q.foreignNetVol !== 0 ? `${q.foreignNetVol > 0 ? '+' : ''}${(q.foreignNetVol / 1000).toFixed(1)}k` : '0';
+    const volProjStr = sc ? `${sc.volRatio.toFixed(2)}x` : '--';
+    const volCls = sc && sc.volRatio >= 1.25 ? 'vn-up' : '';
 
     return `
       <tr class="row-click ${m.sym === selectedSym ? 'row-selected' : ''} ${flashCls}" data-sym="${m.sym}">
@@ -469,6 +493,7 @@ function renderFullLiveBoard() {
         <td class="text-right tabular-nums ${pCls}"><strong>${formatPrice(q.lastPrice)}</strong></td>
         <td class="text-right tabular-nums ${pCls}">${q.chgPct >= 0 ? '+' : ''}${q.chgPct.toFixed(2)}%</td>
         <td class="text-right tabular-nums ${getPriceColorClass(q.ask1, q.ref, q.ceil, q.floor)}">${q.ask1Vol > 0 ? formatPrice(q.ask1) : '--'}</td>
+        <td>${renderContextBadge(sc?.contextTag)}</td>
         <td>
           <div class="obi-wrap tabular-nums">
             <div class="obi-track"><div class="obi-fill" style="width:${q.obi}%"></div></div>
@@ -476,7 +501,7 @@ function renderFullLiveBoard() {
           </div>
         </td>
         <td class="text-right tabular-nums">${formatPrice(q.vwap)}</td>
-        <td class="text-right tabular-nums">${(q.volume / 1000).toLocaleString('vi-VN', { maximumFractionDigits: 1 })}k</td>
+        <td class="text-right tabular-nums ${volCls}">${volProjStr}</td>
         <td class="text-right tabular-nums ${nnCls}">${nnStr}</td>
         <td class="text-right tabular-nums"><strong>${sc ? sc.score : '--'}</strong></td>
         <td><span class="badge ${sigCls}">${sc ? sc.signal : '--'}</span></td>
@@ -553,121 +578,21 @@ function renderHoldingsAndTrades() {
 }
 
 function drawIntradayChart() {
-  const canvas = document.getElementById('canvas-intraday');
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width < 40 || rect.height < 40) return;
-
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(rect.width * dpr);
-  canvas.height = Math.round(rect.height * dpr);
-  const ctx = canvas.getContext('2d');
-  ctx.scale(dpr, dpr);
-
-  const w = rect.width;
-  const h = rect.height;
-  const padL = 56;
-  const padR = 16;
-  const padT = 16;
-  const padB = 28;
-  const cw = w - padL - padR;
-  const ch = h - padT - padB;
-
-  ctx.clearRect(0, 0, w, h);
+  const container = document.getElementById('chart-intraday');
+  const legendEl = document.getElementById('legend-intraday');
+  if (!container) return;
   const snaps = state.snapshots;
   document.getElementById('chart-points-badge').textContent = `${snaps.length} điểm live`;
-
+  if (intradayChartRef) {
+    intradayChartRef.destroy();
+    intradayChartRef = null;
+  }
   if (snaps.length < 2) {
-    ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--muted') || '#94a3b8';
-    ctx.font = '12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Biểu đồ Live sẽ tự vẽ đường NAV vs VN-Index sau khi ghi nhận từ 2 nhịp live trở lên...', w / 2, h / 2);
+    if (legendEl) legendEl.innerHTML = '';
+    container.innerHTML = '<div class="muted" style="display:flex;align-items:center;justify-content:center;height:100%;font-size:12px;text-align:center;padding:18px;">Biểu đồ TradingView LIVE sẽ tự vẽ đường NAV (%) vs VN-Index (%) ngay khi ghi nhận từ 2 nhịp live trở lên (mỗi 60s trong phiên hoặc sau khi bấm ⚡ Quét &amp; Khớp Lệnh).</div>';
     return;
   }
-
-  const baseNav = snaps[0].nav || state.config.initialCapital;
-  const baseVn = snaps.find((s) => s.vnIndex > 0)?.vnIndex || 1;
-
-  const navPcts = snaps.map((s) => ((s.nav - baseNav) / baseNav) * 100);
-  const vnPcts = snaps.map((s) => (s.vnIndex > 0 ? ((s.vnIndex - baseVn) / baseVn) * 100 : 0));
-
-  let minY = Math.min(-0.5, ...navPcts, ...vnPcts);
-  let maxY = Math.max(0.5, ...navPcts, ...vnPcts);
-  const span = Math.max(0.5, maxY - minY);
-  minY -= span * 0.12;
-  maxY += span * 0.12;
-
-  const toX = (i) => padL + (i / (snaps.length - 1)) * cw;
-  const toY = (v) => padT + ((maxY - v) / (maxY - minY)) * ch;
-
-  // Grid lines
-  const mutedColor = getComputedStyle(document.documentElement).getPropertyValue('--muted') || '#94a3b8';
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.15)';
-  ctx.lineWidth = 1;
-  ctx.font = '11px system-ui, sans-serif';
-  ctx.fillStyle = mutedColor;
-  ctx.textAlign = 'right';
-  for (let i = 0; i <= 4; i++) {
-    const val = minY + ((maxY - minY) * i) / 4;
-    const y = toY(val);
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(w - padR, y);
-    ctx.stroke();
-    ctx.fillText(`${val >= 0 ? '+' : ''}${val.toFixed(2)}%`, padL - 6, y + 4);
-  }
-
-  // Zero line
-  const y0 = toY(0);
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-  ctx.setLineDash([4, 4]);
-  ctx.beginPath();
-  ctx.moveTo(padL, y0);
-  ctx.lineTo(w - padR, y0);
-  ctx.stroke();
-
-  // VN-Index dashed line
-  ctx.strokeStyle = '#60a5fa';
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  vnPcts.forEach((v, i) => {
-    const x = toX(i);
-    const y = toY(v);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  // NAV solid green line
-  ctx.strokeStyle = '#10b981';
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  navPcts.forEach((v, i) => {
-    const x = toX(i);
-    const y = toY(v);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-
-  // Trade markers
-  snaps.forEach((s, i) => {
-    if (s.tradesCount > 0) {
-      ctx.fillStyle = '#f59e0b';
-      ctx.beginPath();
-      ctx.arc(toX(i), toY(navPcts[i]), 4.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  });
-
-  // X labels
-  ctx.fillStyle = mutedColor;
-  ctx.textAlign = 'center';
-  const step = Math.max(1, Math.floor(snaps.length / 5));
-  for (let i = 0; i < snaps.length; i += step) {
-    ctx.fillText(snaps[i].timeStr.slice(0, 5), toX(i), h - 8);
-  }
+  intradayChartRef = renderIntradayChart(container, legendEl, snaps);
 }
 
 function renderAll() {
@@ -816,7 +741,7 @@ function bindEvents() {
         const sum = getIntradayHoldingSummary(state, selectedSym);
         qty = sum ? Math.floor((sum.availQty * pct) / 100) * 100 : 0;
       }
-      document.getElementById('live-manual-qty').value = Math.max(100, qty);
+      document.getElementById('live-manual-qty').value = qty >= 100 ? qty : 0;
       renderManualTicketEst();
     });
   });
@@ -953,6 +878,7 @@ async function boot() {
         eodSummary = eod;
         if (cloud.portfolio) {
           restoreIntradayFromCloud(state, cloud);
+          loadIntradayExtras(user.uid, state);
           syncConfigInputsFromState();
           evaluateIntradayMarket(state);
           setSyncStatus('Đã đồng bộ tài khoản LIVE', 'up');

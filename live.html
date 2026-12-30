@@ -152,8 +152,9 @@
             </div>
             <span id="chart-points-badge" class="badge muted tabular-nums">0 điểm</span>
           </div>
-          <div class="chart-box">
-            <canvas id="canvas-intraday"></canvas>
+          <div class="lw-chart" id="chart-intraday-wrap">
+            <div id="legend-intraday" class="lw-legend tabular-nums"></div>
+            <div id="chart-intraday" style="width:100%;height:100%;"></div>
           </div>
         </div>
 
@@ -162,7 +163,7 @@
           <div class="panel-header">
             <div>
               <h2 id="ob-title">Sổ Lệnh 3 Bước Giá · FPT</h2>
-              <p id="ob-sub" class="subtext">Chọn bất kỳ mã nào từ Bảng Điện Tử để đặt lệnh khớp giá thị trường live</p>
+              <p id="ob-sub" class="subtext">Khớp VWAP thực tế đi qua sổ lệnh Bid/Ask 1–3</p>
             </div>
             <select id="sel-ob-sym" aria-label="Chọn mã xem sổ lệnh"></select>
           </div>
@@ -191,8 +192,8 @@
 
           <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-soft);display:flex;flex-direction:column;gap:8px;">
             <div class="row-group">
-              <button id="btn-live-side-buy" class="btn btn-success" style="flex:1;">MUA (Khớp Bán 1)</button>
-              <button id="btn-live-side-sell" class="btn" style="flex:1;">BÁN (Khớp Mua 1)</button>
+              <button id="btn-live-side-buy" class="btn btn-success" style="flex:1;">MUA (Khớp Ask 1–3)</button>
+              <button id="btn-live-side-sell" class="btn" style="flex:1;">BÁN (Khớp Bid 1–3)</button>
             </div>
             <div class="row-group">
               <input id="live-manual-qty" type="number" min="100" step="100" value="1000" style="flex:1;" aria-label="Khối lượng đặt lệnh" />
@@ -213,7 +214,7 @@
           <div class="panel-header">
             <div>
               <h2>📡 Radar Bot Intraday (Nhật Ký Quét Theo Giây)</h2>
-              <p class="subtext">Hiển thị mọi quyết định mua/bán hoặc lý do đứng ngoài của Bot theo từng nhịp quét thực tế</p>
+              <p class="subtext">Hiển thị mọi quyết định mua/bán, trần ngành hoặc lý do đứng ngoài của Bot theo từng nhịp quét thực tế</p>
             </div>
             <span id="radar-count-badge" class="badge muted tabular-nums">0 dòng</span>
           </div>
@@ -227,7 +228,7 @@
           <div class="panel-header">
             <div>
               <h2>🔥 Top 10 Mã Khỏe Nhất Trong Phiên Hiện Tại</h2>
-              <p class="subtext">Xếp hạng theo Xu hướng ngày + VWAP + Áp lực Sổ lệnh (OBI) + Dòng tiền Ngoại</p>
+              <p class="subtext">Xếp hạng theo Xu hướng + VWAP + OBI + Dòng tiền + Ngữ cảnh Tailwind/Headwind</p>
             </div>
             <span id="top-regime-badge" class="badge muted">--</span>
           </div>
@@ -238,6 +239,7 @@
                   <th>Mã</th>
                   <th class="text-right">Giá khớp</th>
                   <th class="text-right">%</th>
+                  <th>Bối cảnh</th>
                   <th>OBI Mua</th>
                   <th class="text-right">Điểm</th>
                   <th>Tín hiệu</th>
@@ -256,7 +258,7 @@
         <div class="panel-header">
           <div>
             <h2>Bảng Điện Tử Trực Tuyến HOSE — 36 Mã Đa Ngành (12 Nhóm Ngành)</h2>
-            <p class="subtext">Bấm vào bất kỳ mã nào để mở Sổ lệnh 3 bước giá và đặt lệnh trực tiếp · Giá tự động nháy xanh/đỏ theo nhịp khớp lệnh thật</p>
+            <p class="subtext">Bấm vào bất kỳ mã nào để mở Sổ lệnh 3 bước giá · Vol ước tính (proj) đã chuẩn hóa theo giờ giao dịch HOSE</p>
           </div>
           <div class="row-group">
             <input id="live-search" type="text" placeholder="Tìm mã (VD: FPT, VCB...)" style="width:170px;" />
@@ -269,8 +271,8 @@
               <option value="Thép">Thép (3)</option>
               <option value="BĐS">BĐS (3)</option>
               <option value="KCN">Khu công nghiệp (3)</option>
-              <option value="Dầu khí">Dầu khí (3)</option>
-              <option value="Điện &amp; Nước">Điện &amp; Nước (3)</option>
+              <option value="Dầu khí">Dầu khí (4)</option>
+              <option value="Điện &amp; Nước">Điện &amp; Nước (2)</option>
               <option value="Hóa chất">Hóa chất (2)</option>
               <option value="Cảng &amp; Vận tải">Cảng &amp; Vận tải (2)</option>
               <option value="Tiêu dùng &amp; XK">Tiêu dùng &amp; XK (2)</option>
@@ -288,11 +290,12 @@
                 <th class="text-right">Khớp</th>
                 <th class="text-right">%</th>
                 <th class="text-right">Bán 1</th>
+                <th>Bối cảnh</th>
                 <th>Áp lực Mua (OBI)</th>
                 <th class="text-right">VWAP</th>
-                <th class="text-right">KL Khớp</th>
+                <th class="text-right">Vol dự phóng</th>
                 <th class="text-right">NN Ròng</th>
-                <th class="text-right">Điểm AI</th>
+                <th class="text-right">Điểm</th>
                 <th>Tín hiệu</th>
               </tr>
             </thead>

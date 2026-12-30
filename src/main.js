@@ -2,1521 +2,1232 @@ import './styles.css';
 import {
   STOCK_UNIVERSE,
   SELL_TAX_RATE,
-  analyzeMarketRegime,
-  applyLiveQuotesOverlay,
-  buildPortfolioDoc,
-  createEngineState,
-  executeBuy,
-  executeSell,
-  formatPrice,
-  formatShortVND,
-  formatVND,
-  getHistoryFetchDays,
-  getHoldingSummary,
-  getPortfolioSnapshot,
-  initLiveDailyAccount,
-  initRealBacktest,
   isLiveDailyMode,
   isValidScenario,
-  parseUploadedCSV,
-  restoreFromCloudData,
-  runLiveDailyCatchUp,
+  getHistoryFetchDays,
+  getStrategyMeta,
+  createEngineState,
+  analyzeMarketRegime,
   scoreAllStocks,
-  serializeDailyLogDoc,
-  serializeTradeDoc,
+  getHoldingSummary,
+  getPortfolioSnapshot,
+  executeBuy,
+  executeSell,
+  initLiveDailyAccount,
+  initRealBacktest,
+  applyLiveQuotesOverlay,
+  runLiveDailyCatchUp,
+  restoreFromCloudData,
   stepOneBacktestDay,
-  updateCurrentDayLogAfterManual
+  runStrategyComparison,
+  updateCurrentDayLogAfterManual,
+  buildPortfolioDoc,
+  serializeTradeDoc,
+  serializeDailyLogDoc,
+  parseUploadedCSV,
+  saveProLocalExtras,
+  loadProLocalExtras,
+  formatPrice,
+  formatVND,
+  formatShortVND
 } from './engine.js';
 import {
+  computeTearSheet,
+  computeBenchmarksForLog,
+  computeFactorLab,
+  computeSectorHeatmap,
+  computeCorrelationMatrix
+} from './quant-analytics.js';
+import {
+  renderEquityChart,
+  renderStockChart,
+  renderUnderwaterChart,
+  renderRollingChart,
+  renderDailyPnlChart,
+  renderStrategyCompareChart
+} from './charts.js';
+import {
   auth,
-  loadUserAccount,
-  normalizeLocalhostOrigin,
-  replaceFullAccountInCloud,
-  saveAccountIncremental,
   signInWithGoogle,
   signOutUser,
-  subscribeAuth
+  subscribeAuth,
+  loadUserAccount,
+  saveAccountIncremental,
+  replaceFullAccountInCloud
 } from './firebase.js';
 
-normalizeLocalhostOrigin();
-
 const state = createEngineState();
-const datasetCache = new Map();
+const historyCache = new Map();
+let activeTab = 'overview';
 let selectedSym = 'FPT';
 let manualSide = 'BUY';
-let activeTab = 'overview';
+let subChartMode = 'rsi';
 let playTimer = null;
-let livePollTimer = null;
-let currentUser = null;
-let syncBusy = false;
-let equityHoverIdx = -1;
-let stockHoverIdx = -1;
-let dailyHoverIdx = -1;
+let lastCompareRuns = null;
+let lastCompareVnLog = null;
+let lastFactorLab = null;
 
-// =========================================================================
-// LIVE & HISTORICAL HOSE DATA FETCHING
-// =========================================================================
-function setSourceBadge(text, tone = 'up') {
-  const el = document.getElementById('source-badge');
+// Chart lifecycle handles
+const charts = {
+  equity: null,
+  stock: null,
+  underwater: null,
+  rolling: null,
+  dailyPnl: null,
+  compare: null
+};
+
+function destroyChart(key) {
+  if (charts[key]) {
+    try { charts[key].destroy(); } catch { /* ignore */ }
+    charts[key] = null;
+  }
+}
+
+function getAccountKey() {
+  return auth.currentUser?.uid || 'guest';
+}
+
+function setSyncStatus(text, tone = 'muted') {
+  const el = document.getElementById('sync-status');
   if (!el) return;
   el.textContent = text;
   el.className = `badge ${tone === 'up' ? 'badge-up' : tone === 'down' ? 'badge-down' : 'muted'}`;
 }
 
-function updateToolbarModeVisibility() {
-  const isLive = isLiveDailyMode(state.config.scenario) && !state.customCsvMode;
-  document.getElementById('live-controls').classList.toggle('hidden', !isLive);
-  document.getElementById('backtest-controls').classList.toggle('hidden', isLive);
+function priceColorClass(p, ref, ceil, floor) {
+  if (!p || !ref) return 'vn-ref';
+  if (ceil && p >= ceil) return 'vn-ceil';
+  if (floor && p <= floor) return 'vn-floor';
+  if (p > ref) return 'vn-up';
+  if (p < ref) return 'vn-down';
+  return 'vn-ref';
 }
 
-function updateLiveMetaPills() {
-  const meta = state.liveMeta;
-  const phaseEl = document.getElementById('live-phase-label');
-  const breadthEl = document.getElementById('live-breadth-pill');
-  if (!meta) return;
-
-  const timePart = meta.latestTime || meta.clock?.vnTime || '';
-  const phaseLabel = meta.clock?.phaseLabel || 'HOSE';
-  phaseEl.textContent = timePart ? `${timePart} · ${phaseLabel}` : phaseLabel;
-
-  if (meta.breadth && (meta.breadth.advances > 0 || meta.breadth.declines > 0)) {
-    breadthEl.classList.remove('hidden');
-    breadthEl.innerHTML = `<span class="vn-up">▲ ${meta.breadth.advances}</span> · <span class="vn-down">▼ ${meta.breadth.declines}</span> · <span class="vn-ceil">CE ${meta.breadth.ceilingStocks}</span> · <span class="vn-floor">FL ${meta.breadth.floorStocks}</span>`;
-  }
+function signalBadgeClass(sig) {
+  if (sig === 'MUA MẠNH') return 'badge-up';
+  if (sig === 'THEO DÕI MUA') return 'badge';
+  if (sig === 'YẾU / BÁN') return 'badge-down';
+  return 'muted';
 }
 
-async function fetchRealHistoryDataset(days, bypassCache = false) {
-  if (!bypassCache && datasetCache.has(days)) {
-    return datasetCache.get(days);
-  }
+function heatColor(pct, maxAbs = 8) {
+  const v = Math.max(-maxAbs, Math.min(maxAbs, Number(pct || 0)));
+  const alpha = (0.12 + (Math.abs(v) / maxAbs) * 0.45).toFixed(2);
+  if (v > 0.05) return `rgba(16, 185, 129, ${alpha})`;
+  if (v < -0.05) return `rgba(239, 68, 68, ${alpha})`;
+  return 'rgba(148, 163, 184, 0.12)';
+}
+
+function corrColor(val) {
+  const v = Math.max(-1, Math.min(1, Number(val || 0)));
+  if (v >= 0.7) return 'rgba(239, 68, 68, 0.42)';
+  if (v >= 0.45) return 'rgba(245, 158, 11, 0.28)';
+  if (v <= -0.1) return 'rgba(16, 185, 129, 0.30)';
+  return 'rgba(148, 163, 184, 0.12)';
+}
+
+// =========================================================================
+// DATA LOADING & CLOUD SYNC
+// =========================================================================
+async function fetchRealHistory(days) {
+  if (historyCache.has(days)) return historyCache.get(days);
   const res = await fetch(`/api/market-history?days=${days}`, { cache: 'no-store' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`Lỗi tải dữ liệu lịch sử HOSE (HTTP ${res.status})`);
   const data = await res.json();
-  if (!data || !Array.isArray(data.vnIndex) || data.vnIndex.length < 55) {
-    throw new Error('Không tải được dữ liệu thị trường HOSE.');
-  }
-  datasetCache.set(days, data);
+  historyCache.set(days, data);
   return data;
 }
 
-async function fetchLiveQuotes() {
-  const res = await fetch('/api/market-live', { cache: 'no-store' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return await res.json();
-}
-
-function stopLivePolling() {
-  if (livePollTimer) {
-    clearInterval(livePollTimer);
-    livePollTimer = null;
-  }
-}
-
-function startLivePolling() {
-  stopLivePolling();
-  if (!isLiveDailyMode(state.config.scenario) || state.customCsvMode) return;
-  livePollTimer = setInterval(() => {
-    refreshLiveNow(false);
-  }, 30000); // Auto-refresh live HOSE prices every 30 seconds
-}
-
-async function refreshLiveNow(manualClick = false) {
-  if (!isLiveDailyMode(state.config.scenario) || state.customCsvMode) return;
-  const btn = document.getElementById('btn-refresh-live');
-  if (manualClick && btn) btn.textContent = 'Đang cập nhật...';
+async function fetchLiveOverlayOnce() {
   try {
-    const live = await fetchLiveQuotes();
-    applyLiveQuotesOverlay(state, live);
-
-    // If a brand-new official EOD session has finished while the page is open, auto-run Bot catch-up!
-    if (live.isOfficialEodReady && live.latestIso > state.lastProcessedIso) {
-      const freshDs = await fetchRealHistoryDataset(getHistoryFetchDays('live_daily'), true);
-      const caught = runLiveDailyCatchUp(state, freshDs, false);
-      if (caught.processedDays > 0 && auth.currentUser) {
-        await persistIncremental(caught.newTrades, caught.newLogs);
-      }
+    const res = await fetch('/api/market-live', { cache: 'no-store' });
+    if (!res.ok) return false;
+    const payload = await res.json();
+    if (isLiveDailyMode(state.config.scenario)) {
+      applyLiveQuotesOverlay(state, payload);
+      renderHeaderAndKpis();
+      renderLiveClockPills();
+      if (activeTab === 'overview') renderOverview();
+      else if (activeTab === 'market') renderMarket();
+      else if (activeTab === 'heatmap') renderHeatmapAndRisk();
+      else if (activeTab === 'portfolio') renderPortfolio();
     }
-
-    updateLiveMetaPills();
-    const badgeTxt = live.clock?.isTradingLive
-      ? `● LIVE HOSE (${live.latestTime || live.clock.vnTime})`
-      : `● LIVE HOSE · Chốt ${live.latestDateStr}`;
-    setSourceBadge(badgeTxt, 'up');
-    renderAll();
-  } catch (err) {
-    console.error('Live refresh error:', err);
-    if (manualClick) setSourceBadge('Mất kết nối tạm thời với HOSE', 'down');
-  } finally {
-    if (manualClick && btn) btn.textContent = '↻ Cập nhật giá Live';
-  }
-}
-
-async function initializeForCurrentScenario() {
-  stopAutoPlay();
-  stopLivePolling();
-  const scen = isValidScenario(state.config.scenario) ? state.config.scenario : 'live_daily';
-  state.config.scenario = scen;
-  document.getElementById('sel-scenario').value = scen;
-  updateToolbarModeVisibility();
-
-  const days = getHistoryFetchDays(scen);
-  setSourceBadge('Đang kết nối dữ liệu thật HOSE...', 'muted');
-  try {
-    const ds = await fetchRealHistoryDataset(days, isLiveDailyMode(scen));
-    if (isLiveDailyMode(scen)) {
-      initLiveDailyAccount(state, ds);
-      updateLiveMetaPills();
-      const isLiveNow = ds.liveMeta?.clock?.isTradingLive;
-      setSourceBadge(
-        isLiveNow ? `● LIVE HOSE (${ds.liveMeta?.latestTime || ''})` : `● LIVE HOSE · Phiên ${ds.endDate}`,
-        'up'
-      );
-      startLivePolling();
-    } else {
-      initRealBacktest(state, ds);
-      setSourceBadge(`Backtest Thật HOSE · ${ds.startDate} → ${ds.endDate}`, 'up');
-    }
-    renderAll();
     return true;
   } catch (err) {
-    console.error('Failed to load real HOSE market data:', err);
-    setSourceBadge('Lỗi kết nối dữ liệu HOSE — bấm Làm mới để thử lại', 'down');
-    document.getElementById('expert-commentary').textContent =
-      'Không thể tải dữ liệu trực tuyến từ sàn HOSE lúc này. Vui lòng kiểm tra kết nối mạng và bấm nút Khởi tạo lại.';
+    console.warn('Live overlay error:', err?.message || err);
     return false;
   }
 }
 
+async function persistIncremental(newTrades = [], updatedLogs = []) {
+  saveProLocalExtras(getAccountKey(), state);
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    setSyncStatus('Đang lưu Cloud...', 'muted');
+    const pDoc = buildPortfolioDoc(state, user.uid);
+    const tDocs = newTrades.map((t) => serializeTradeDoc(t, user.uid));
+    const lDocs = updatedLogs.map((l) => serializeDailyLogDoc(l, user.uid));
+    await saveAccountIncremental(user.uid, pDoc, tDocs, lDocs);
+    setSyncStatus('Đã đồng bộ Cloud', 'up');
+  } catch (err) {
+    console.error('Cloud save error:', err);
+    setSyncStatus('Lỗi lưu Cloud', 'down');
+  }
+}
+
+async function persistFullReset() {
+  saveProLocalExtras(getAccountKey(), state);
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    setSyncStatus('Đang đồng bộ lại Cloud...', 'muted');
+    const pDoc = buildPortfolioDoc(state, user.uid);
+    const tDocs = state.trades.map((t) => serializeTradeDoc(t, user.uid));
+    const lDocs = state.dailyLog.map((l) => serializeDailyLogDoc(l, user.uid));
+    await replaceFullAccountInCloud(user.uid, pDoc, tDocs, lDocs);
+    setSyncStatus('Đã đồng bộ Cloud', 'up');
+  } catch (err) {
+    console.error('Cloud reset error:', err);
+    setSyncStatus('Lỗi đồng bộ Cloud', 'down');
+  }
+}
+
 // =========================================================================
-// SYNC STATUS & AUTH UI
+// CONFIG SYNC
 // =========================================================================
-function setSyncStatus(text, tone = 'muted') {
-  const el = document.getElementById('sync-status');
-  el.textContent = text;
-  el.className = `badge ${tone === 'up' ? 'badge-up' : tone === 'down' ? 'badge-down' : 'muted'}`;
+function syncConfigInputs() {
+  const c = state.config;
+  document.getElementById('chk-auto-bot').checked = Boolean(c.autoBot);
+  document.getElementById('sel-strategy-quick').value = c.strategy;
+  document.getElementById('sel-scenario').value = c.scenario;
+
+  document.getElementById('cfg-capital').value = c.initialCapital;
+  document.getElementById('cfg-strategy').value = c.strategy;
+  document.getElementById('cfg-exec-mode').value = c.execMode || 'next_open';
+  document.getElementById('cfg-slippage').value = c.slippageBps ?? 15;
+  document.getElementById('cfg-sizing').value = c.sizingMode || 'inv_vol';
+  document.getElementById('cfg-risk-trade').value = c.riskPerTradePct ?? 1.25;
+  document.getElementById('cfg-sl').value = c.stopLossPct;
+  document.getElementById('cfg-tp').value = c.takeProfitPct;
+  document.getElementById('cfg-trail').value = c.trailingStopPct;
+  document.getElementById('cfg-buy-thresh').value = c.buyThreshold ?? 76;
+  document.getElementById('cfg-max-weight').value = c.maxStockWeightPct;
+  document.getElementById('cfg-max-pos').value = c.maxPositions;
+  document.getElementById('cfg-max-sec-pos').value = c.maxSectorPositions ?? 2;
+  document.getElementById('cfg-max-sec-weight').value = c.maxSectorWeightPct ?? 40;
+  document.getElementById('cfg-fee').value = c.feeRate;
+  document.getElementById('cfg-cash-yield').value = c.cashYieldPct;
+  document.getElementById('cfg-vol-target').value = c.volTargetPct ?? 22;
+  document.getElementById('cfg-regime').checked = Boolean(c.regimeFilter);
+  document.getElementById('cfg-vol-target-on').checked = Boolean(c.volTargetEnabled);
 }
 
-function showAuthFallback(message, url) {
-  const banner = document.getElementById('auth-fallback-banner');
-  document.getElementById('auth-fallback-text').textContent = message;
-  document.getElementById('auth-fallback-link').href = url;
-  banner.classList.remove('hidden');
+function readConfigInputs() {
+  const c = state.config;
+  c.initialCapital = Math.max(10000000, Math.min(100000000000, Number(document.getElementById('cfg-capital').value) || 500000000));
+  c.strategy = document.getElementById('cfg-strategy').value;
+  c.execMode = document.getElementById('cfg-exec-mode').value === 'close' ? 'close' : 'next_open';
+  c.slippageBps = Math.max(0, Math.min(100, Number(document.getElementById('cfg-slippage').value) || 0));
+  c.sizingMode = document.getElementById('cfg-sizing').value;
+  c.riskPerTradePct = Math.max(0.4, Math.min(3, Number(document.getElementById('cfg-risk-trade').value) || 1.25));
+  c.stopLossPct = Math.max(1, Math.min(30, Number(document.getElementById('cfg-sl').value) || 7));
+  c.takeProfitPct = Math.max(2, Math.min(150, Number(document.getElementById('cfg-tp').value) || 18));
+  c.trailingStopPct = Math.max(1, Math.min(25, Number(document.getElementById('cfg-trail').value) || 5.5));
+  c.buyThreshold = Math.max(50, Math.min(90, Math.trunc(Number(document.getElementById('cfg-buy-thresh').value) || 76)));
+  c.maxStockWeightPct = Math.max(5, Math.min(100, Number(document.getElementById('cfg-max-weight').value) || 22));
+  c.maxPositions = Math.max(1, Math.min(15, Math.trunc(Number(document.getElementById('cfg-max-pos').value) || 5)));
+  c.maxSectorPositions = Math.max(1, Math.min(10, Math.trunc(Number(document.getElementById('cfg-max-sec-pos').value) || 2)));
+  c.maxSectorWeightPct = Math.max(15, Math.min(100, Number(document.getElementById('cfg-max-sec-weight').value) || 40));
+  c.feeRate = Math.max(0, Math.min(0.02, Number(document.getElementById('cfg-fee').value) ?? 0.0015));
+  c.cashYieldPct = Math.max(0, Math.min(15, Number(document.getElementById('cfg-cash-yield').value) || 0));
+  c.volTargetPct = Math.max(12, Math.min(45, Number(document.getElementById('cfg-vol-target').value) || 22));
+  c.regimeFilter = document.getElementById('cfg-regime').checked;
+  c.volTargetEnabled = document.getElementById('cfg-vol-target-on').checked;
+  c.autoBot = document.getElementById('chk-auto-bot').checked;
+  document.getElementById('sel-strategy-quick').value = c.strategy;
 }
 
-function hideAuthFallback() {
-  document.getElementById('auth-fallback-banner').classList.add('hidden');
-}
-
-function updateAuthUI(user) {
-  const btnSignIn = document.getElementById('btn-google-signin');
-  const userChip = document.getElementById('user-chip');
-  const userName = document.getElementById('user-name');
-  const userAvatar = document.getElementById('user-avatar');
-  const btnSave = document.getElementById('btn-save-cloud');
-
-  if (user) {
-    hideAuthFallback();
-    btnSignIn.classList.add('hidden');
-    userChip.classList.remove('hidden');
-    userName.textContent = user.displayName || user.email || 'Tài khoản';
-    if (user.photoURL) {
-      userAvatar.src = user.photoURL;
-      userAvatar.classList.remove('hidden');
-    } else {
-      userAvatar.classList.add('hidden');
-    }
-    btnSave.textContent = 'Đồng bộ ngay';
+// =========================================================================
+// RENDERERS
+// =========================================================================
+function renderLiveClockPills() {
+  const live = isLiveDailyMode(state.config.scenario);
+  document.getElementById('live-controls').classList.toggle('hidden', !live);
+  document.getElementById('backtest-controls').classList.toggle('hidden', live);
+  const meta = state.liveMeta;
+  if (meta?.clock) {
+    document.getElementById('live-phase-label').textContent = `${meta.clock.todayVN} · ${meta.clock.phaseLabel}`;
+  }
+  const brPill = document.getElementById('live-breadth-pill');
+  if (meta?.breadth && (meta.breadth.advances || meta.breadth.declines)) {
+    brPill.classList.remove('hidden');
+    brPill.innerHTML = `<span class="vn-up">▲${meta.breadth.advances}</span> <span class="vn-ref">■${meta.breadth.noChange}</span> <span class="vn-down">▼${meta.breadth.declines}</span>`;
   } else {
-    btnSignIn.classList.remove('hidden');
-    userChip.classList.add('hidden');
-    btnSave.textContent = 'Lưu tài khoản';
-    setSyncStatus('Chế độ dùng thử (chưa lưu)', 'muted');
+    brPill.classList.add('hidden');
   }
 }
 
-async function persistIncremental(newTrades, updatedLogs) {
-  const u = auth.currentUser;
-  if (!u || state.customCsvMode || !state.vnIndex.length) return;
-  syncBusy = true;
-  setSyncStatus('Đang lưu...', 'muted');
-  try {
-    const pDoc = buildPortfolioDoc(state, u.uid);
-    const tDocs = newTrades.map((t) => serializeTradeDoc(t, u.uid));
-    const lDocs = updatedLogs.map((l) => serializeDailyLogDoc(l, u.uid));
-    await saveAccountIncremental(u.uid, pDoc, tDocs, lDocs);
-    setSyncStatus(`Đã lưu · ${pDoc.currentDateStr}`, 'up');
-  } catch (err) {
-    console.error(err);
-    setSyncStatus('Lỗi đồng bộ dữ liệu', 'down');
-  } finally {
-    syncBusy = false;
-  }
-}
-
-async function persistFullState() {
-  const u = auth.currentUser;
-  if (!u || state.customCsvMode || !state.vnIndex.length) return;
-  syncBusy = true;
-  setSyncStatus('Đang đồng bộ toàn bộ...', 'muted');
-  try {
-    const pDoc = buildPortfolioDoc(state, u.uid);
-    const tDocs = state.trades.map((t) => serializeTradeDoc(t, u.uid));
-    const lDocs = state.dailyLog.map((l) => serializeDailyLogDoc(l, u.uid));
-    await replaceFullAccountInCloud(u.uid, pDoc, tDocs, lDocs);
-    setSyncStatus(`Đã lưu tài khoản · ${pDoc.currentDateStr}`, 'up');
-  } catch (err) {
-    console.error(err);
-    setSyncStatus('Lỗi đồng bộ dữ liệu', 'down');
-  } finally {
-    syncBusy = false;
-  }
-}
-
-async function handleSignInAndOptionallySave(saveAfterSignIn = false) {
-  const res = await signInWithGoogle();
-  if (res.redirected) return;
-  if (!res.user) {
-    if (res.fallbackUrl) {
-      showAuthFallback(
-        'Trình duyệt chặn cửa sổ đăng nhập Google hoặc đang chạy trong khung xem trước. Vui lòng mở trực tiếp trên trình duyệt:',
-        res.fallbackUrl
-      );
-    } else if (res.errorMessage) {
-      setSyncStatus('Đăng nhập chưa hoàn tất', 'down');
-    }
-    return;
-  }
-  currentUser = res.user;
-  updateAuthUI(currentUser);
-  if (saveAfterSignIn) {
-    await persistFullState();
-  }
-}
-
-function syncConfigInputsFromState() {
-  document.getElementById('cfg-capital').value = state.config.initialCapital;
-  document.getElementById('cfg-sl').value = state.config.stopLossPct;
-  document.getElementById('cfg-tp').value = state.config.takeProfitPct;
-  document.getElementById('cfg-trail').value = state.config.trailingStopPct;
-  document.getElementById('cfg-max-weight').value = state.config.maxStockWeightPct;
-  document.getElementById('cfg-max-pos').value = state.config.maxPositions;
-  document.getElementById('cfg-fee').value = +(state.config.feeRate * 100).toFixed(2);
-  document.getElementById('cfg-cash-yield').value = Number(state.config.cashYieldPct ?? 4.0);
-  document.getElementById('cfg-regime-filter').checked = state.config.regimeFilter;
-  document.getElementById('chk-auto-bot').checked = state.config.autoBot;
-  document.getElementById('sel-strategy-quick').value = state.config.strategy;
-  document.getElementById('sel-scenario').value = state.config.scenario;
-  updateToolbarModeVisibility();
-}
-
-// =========================================================================
-// RENDERING
-// =========================================================================
-function getVnColorClass(price, ref, ceil, floor) {
-  if (price >= ceil) return 'vn-ceil';
-  if (price <= floor) return 'vn-floor';
-  if (price > ref) return 'vn-up';
-  if (price < ref) return 'vn-down';
-  return 'vn-ref';
-}
-
-function getThemeColors() {
-  const cs = getComputedStyle(document.documentElement);
-  const g = (v, fb) => cs.getPropertyValue(v).trim() || fb;
-  return {
-    fg: g('--fg', '#eaf0f8'),
-    muted: g('--muted', '#8ea0b8'),
-    border: g('--border', '#233044'),
-    primary: g('--primary', '#2563eb'),
-    up: g('--up', '#10b981'),
-    down: g('--down', '#ef4444'),
-    c1: g('--chart-1', '#3b82f6'),
-    c2: g('--chart-2', '#06b6d4'),
-    c3: g('--chart-3', '#f59e0b')
-  };
-}
-
-function renderAll() {
-  if (!state.dailyLog.length || !state.vnIndex.length) return;
-  renderHeaderAndKPIs();
-  renderOverview();
-  renderMarketTable();
-  renderStockChart();
-  renderManualTicket();
-  renderPortfolio();
-  renderTrades();
-  renderDailyJournal();
-  drawEquityChart();
-  drawDailyPnLChart();
-}
-
-function renderHeaderAndKPIs() {
-  const latestDay = state.dailyLog[state.dailyLog.length - 1];
+function renderHeaderAndKpis() {
+  if (!state.vnIndex.length) return;
   const regime = analyzeMarketRegime(state);
+  const snap = getPortfolioSnapshot(state);
   const vn = state.vnIndex[state.vnIndex.length - 1];
+  const ts = computeTearSheet(state.dailyLog, state.trades, state.config.initialCapital, state.config.cashYieldPct, state.totalCashYield);
+  const bm = computeBenchmarksForLog(state);
 
-  const sessText = isLiveDailyMode(state.config.scenario)
-    ? `Live · ${state.dailyLog.length} phiên`
-    : (state.realTotalDays > 0 ? `Ngày ${state.dayIndex}/${state.realTotalDays}` : `Ngày ${state.dayIndex}`);
-  document.getElementById('hdr-session').textContent = sessText;
-  document.getElementById('hdr-date').textContent = vn.dateStr;
+  const regBadge = document.getElementById('regime-badge');
+  regBadge.textContent = regime.label;
+  regBadge.className = `badge ${regime.code === 'UPTREND' ? 'badge-up' : regime.code === 'DOWNTREND' ? 'badge-down' : ''}`;
+
+  document.getElementById('hdr-session').textContent = state.customCsvMode
+    ? `CSV #${state.dayIndex}`
+    : isLiveDailyMode(state.config.scenario)
+      ? `Ngày ${state.dayIndex}`
+      : `${state.dayIndex}/${state.realTotalDays}`;
+  document.getElementById('hdr-date').textContent = vn.dateStr || '--/--/----';
   document.getElementById('hdr-vnindex').textContent = vn.close.toFixed(2);
   const vnChgEl = document.getElementById('hdr-vnindex-chg');
   vnChgEl.textContent = `${vn.chgPct >= 0 ? '+' : ''}${vn.chgPct.toFixed(2)}%`;
-  vnChgEl.className = vn.chgPct > 0 ? 'vn-up' : vn.chgPct < 0 ? 'vn-down' : 'vn-ref';
+  vnChgEl.className = vn.chgPct >= 0 ? 'vn-up' : 'vn-down';
 
-  const regEl = document.getElementById('regime-badge');
-  regEl.textContent = regime.label;
-  regEl.className = `badge ${regime.tone}`;
+  const cumPnL = snap.nav - state.config.initialCapital;
+  const cumPct = state.config.initialCapital > 0 ? (cumPnL / state.config.initialCapital) * 100 : 0;
+  const curLog = state.dailyLog[state.dailyLog.length - 1] || { dailyPnL: 0, dailyPct: 0 };
 
   document.getElementById('kpi-init-cap').textContent = `Vốn ${formatShortVND(state.config.initialCapital)}`;
-  document.getElementById('kpi-nav').textContent = formatVND(latestDay.nav);
+  document.getElementById('kpi-nav').textContent = formatVND(snap.nav);
+  const totalPnlEl = document.getElementById('kpi-total-pnl');
+  totalPnlEl.textContent = `${cumPnL >= 0 ? '+' : ''}${formatVND(cumPnL)} (${cumPct >= 0 ? '+' : ''}${cumPct.toFixed(2)}%)`;
+  totalPnlEl.className = `kpi-sub ${cumPnL >= 0 ? 'vn-up' : 'vn-down'}`;
 
-  const totPnlEl = document.getElementById('kpi-total-pnl');
-  totPnlEl.textContent = `${latestDay.cumPnL >= 0 ? '+' : ''}${formatVND(latestDay.cumPnL)} (${latestDay.cumPct >= 0 ? '+' : ''}${latestDay.cumPct.toFixed(2)}%)`;
-  totPnlEl.className = `kpi-sub ${latestDay.cumPnL > 0 ? 'vn-up' : latestDay.cumPnL < 0 ? 'vn-down' : 'muted'}`;
-
+  document.getElementById('kpi-exec-badge').textContent = state.config.execMode === 'next_open'
+    ? `Open+${state.config.slippageBps}bps`
+    : 'Close';
   const dPnlEl = document.getElementById('kpi-daily-pnl');
-  dPnlEl.textContent = `${latestDay.dailyPnL >= 0 ? '+' : ''}${formatVND(latestDay.dailyPnL)}`;
-  dPnlEl.className = `kpi-val ${latestDay.dailyPnL > 0 ? 'vn-up' : latestDay.dailyPnL < 0 ? 'vn-down' : ''}`;
+  dPnlEl.textContent = `${curLog.dailyPnL >= 0 ? '+' : ''}${formatVND(curLog.dailyPnL)}`;
+  dPnlEl.className = `kpi-val ${curLog.dailyPnL >= 0 ? 'vn-up' : 'vn-down'}`;
+  document.getElementById('kpi-daily-pct').textContent = `${curLog.dailyPct >= 0 ? '+' : ''}${curLog.dailyPct.toFixed(2)}% · ${vn.dateStr}`;
 
-  const dPctEl = document.getElementById('kpi-daily-pct');
-  dPctEl.textContent = `${latestDay.dailyPct >= 0 ? '+' : ''}${latestDay.dailyPct.toFixed(2)}% · ${latestDay.tradesCount} lệnh trong phiên`;
-  dPctEl.className = `kpi-sub ${latestDay.dailyPnL > 0 ? 'vn-up' : latestDay.dailyPnL < 0 ? 'vn-down' : 'muted'}`;
-
-  const snap = getPortfolioSnapshot(state);
-  document.getElementById('kpi-cash').textContent = formatVND(snap.cash);
   document.getElementById('kpi-exposure-pct').textContent = `CP: ${snap.exposurePct.toFixed(1)}%`;
-  const yieldTxt = state.totalCashYield > 0 ? ` · Lãi tiền mặt: +${formatShortVND(state.totalCashYield)}` : '';
-  document.getElementById('kpi-stock-val').textContent = `CP: ${formatShortVND(snap.stockValue)} (${snap.positions.length} mã)${yieldTxt}`;
+  document.getElementById('kpi-cash').textContent = formatVND(snap.cash);
+  document.getElementById('kpi-stock-val').textContent = `CP: ${formatShortVND(snap.stockValue)} · Lãi TM: ${formatShortVND(state.totalCashYield || 0)}`;
 
-  const closed = state.trades.filter((t) => t.side === 'SELL');
-  const wins = closed.filter((t) => t.realizedPnL > 0);
-  const losses = closed.filter((t) => t.realizedPnL <= 0);
-  const grossWin = wins.reduce((a, b) => a + b.realizedPnL, 0);
-  const grossLoss = Math.abs(losses.reduce((a, b) => a + b.realizedPnL, 0));
-  const winRate = closed.length ? (wins.length / closed.length) * 100 : null;
-  const pf = grossLoss > 0 ? (grossWin / grossLoss).toFixed(2) : (grossWin > 0 ? '∞' : '--');
+  document.getElementById('kpi-calmar').textContent = `Cal: ${ts.ready ? ts.calmar.toFixed(2) : '--'}`;
+  document.getElementById('kpi-sharpe').textContent = ts.ready ? `${ts.sharpe.toFixed(2)} / ${ts.sortino.toFixed(2)}` : '-- / --';
+  document.getElementById('kpi-winrate-sub').textContent = `WR: ${ts.roundTrips.length ? ts.winRatePct.toFixed(1) : '--'}% · PF: ${ts.roundTrips.length ? ts.profitFactor.toFixed(2) : '--'} (${ts.roundTrips.length} RT)`;
 
-  document.getElementById('kpi-winrate').textContent = winRate === null ? '--%' : `${winRate.toFixed(1)}%`;
-  document.getElementById('kpi-pf').textContent = `${closed.length} lệnh chốt · PF: ${pf}`;
-
-  const vnBase = state.dailyLog[0].vnIndex;
-  const vnCumPct = ((latestDay.vnIndex - vnBase) / vnBase) * 100;
-  const alpha = latestDay.cumPct - vnCumPct;
+  const lastEw = bm.ew36Pct[bm.ew36Pct.length - 1] ?? 0;
+  document.getElementById('kpi-ew-cmp').textContent = `vs EW36: ${cumPct - lastEw >= 0 ? '+' : ''}${(cumPct - lastEw).toFixed(1)}%`;
   const alphaEl = document.getElementById('kpi-alpha');
-  alphaEl.textContent = `${alpha >= 0 ? '+' : ''}${alpha.toFixed(2)}%`;
-  alphaEl.className = `kpi-val ${alpha > 0 ? 'vn-up' : alpha < 0 ? 'vn-down' : ''}`;
+  alphaEl.textContent = `${ts.excessReturnPct >= 0 ? '+' : ''}${ts.excessReturnPct.toFixed(2)}%`;
+  alphaEl.className = `kpi-val ${ts.excessReturnPct >= 0 ? 'vn-up' : 'vn-down'}`;
+  document.getElementById('kpi-maxdd').textContent = `Max DD: ${ts.maxDrawdownPct.toFixed(2)}% · Vol: ${ts.annVolPct.toFixed(1)}%`;
 
-  const maxDd = state.dailyLog.reduce((min, r) => Math.min(min, r.drawdownPct), 0);
-  document.getElementById('kpi-maxdd').textContent = `Max Drawdown: ${maxDd.toFixed(2)}%`;
-
-  document.getElementById('tab-pos-count').textContent = snap.positions.length;
-  document.getElementById('tab-trade-count').textContent = state.trades.length;
-  document.getElementById('tab-day-count').textContent = state.dailyLog.length;
+  document.getElementById('tab-pos-count').textContent = String(snap.positions.length);
+  document.getElementById('tab-trade-count').textContent = String(state.trades.length);
+  document.getElementById('tab-day-count').textContent = String(state.dailyLog.length);
+  renderLiveClockPills();
 }
 
 function renderOverview() {
-  const vn = state.vnIndex[state.vnIndex.length - 1];
-  document.getElementById('brief-date').textContent = vn.dateStr;
-  document.getElementById('expert-commentary').textContent = state.latestCommentary;
-
   const snap = getPortfolioSnapshot(state);
-  const cashPct = snap.nav > 0 ? (snap.cash / snap.nav) * 100 : 100;
-  document.getElementById('alloc-summary').textContent = `Tiền mặt ${cashPct.toFixed(1)}% · CP ${snap.exposurePct.toFixed(1)}%`;
+  const regime = analyzeMarketRegime(state);
+  const bm = computeBenchmarksForLog(state);
+  const ts = computeTearSheet(state.dailyLog, state.trades, state.config.initialCapital, state.config.cashYieldPct, state.totalCashYield);
+  const stratMeta = getStrategyMeta(state.config.strategy);
 
+  destroyChart('equity');
+  charts.equity = renderEquityChart(
+    document.getElementById('chart-equity'),
+    document.getElementById('legend-equity'),
+    state.dailyLog,
+    bm
+  );
+
+  const pureEl = document.getElementById('ov-pure-badge');
+  pureEl.textContent = `Pure CP: ${ts.pureStockReturnPct >= 0 ? '+' : ''}${ts.pureStockReturnPct.toFixed(2)}% · Lãi TM: +${ts.cashYieldContribPct.toFixed(2)}%`;
+  pureEl.className = `badge ${ts.pureStockReturnPct >= 0 ? 'badge-up' : 'badge-down'} tabular-nums`;
+
+  document.getElementById('ov-risk-sub').textContent = `Sizing: ${state.config.sizingMode} · Trần ngành: ${state.config.maxSectorPositions} mã (${state.config.maxSectorWeightPct}%) · VolTarget: ${state.config.volTargetEnabled ? state.config.volTargetPct + '%' : 'TẮT'} (VNI Vol20: ${regime.vnVol20}%)`;
+  document.getElementById('ov-commentary').textContent = state.latestCommentary || 'Sẵn sàng giao dịch.';
+  document.getElementById('ov-pending-count').textContent = state.pendingOrders?.length ? `${state.pendingOrders.length} lệnh chờ mở cửa phiên kế` : '';
+  document.getElementById('ov-top-strat').textContent = stratMeta.name;
+
+  // Allocation & Sector bars
   const allocRows = [
-    { label: 'Tiền mặt (Sức mua)', pct: cashPct, val: snap.cash, color: 'var(--muted)' },
-    ...snap.positions.sort((a, b) => b.mktVal - a.mktVal).map((p, i) => ({
-      label: `${p.sym} (${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(1)}%)`,
-      pct: (p.mktVal / snap.nav) * 100,
-      val: p.mktVal,
-      color: `var(--chart-${(i % 5) + 1})`
-    }))
+    { label: 'Tiền mặt (lãi ' + state.config.cashYieldPct + '%)', pct: snap.nav > 0 ? (snap.cash / snap.nav) * 100 : 100, color: 'var(--up)' }
   ];
+  const secColors = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)'];
+  Object.entries(snap.sectorValues || {})
+    .sort((a, b) => b[1] - a[1])
+    .forEach(([sec, val], i) => {
+      allocRows.push({ label: sec, pct: snap.nav > 0 ? (val / snap.nav) * 100 : 0, color: secColors[i % secColors.length] });
+    });
 
-  document.getElementById('alloc-bars').innerHTML = allocRows.map((r) => `
+  document.getElementById('ov-allocation').innerHTML = allocRows.map((r) => `
     <div>
-      <div class="panel-header tabular-nums">
-        <strong>${r.label}</strong>
-        <span class="muted">${formatShortVND(r.val)} (${r.pct.toFixed(1)}%)</span>
+      <div style="display:flex;justify-content:space-between;font-size:11px;">
+        <span>${r.label}</span><strong class="tabular-nums">${r.pct.toFixed(1)}%</strong>
       </div>
-      <div class="progress-track">
-        <div class="progress-fill" style="width:${Math.max(1, r.pct)}%;background:${r.color};"></div>
+      <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, r.pct)}%;background:${r.color};"></div></div>
+    </div>
+  `).join('');
+
+  // Recent 5 trades
+  const rec = [...state.trades].reverse().slice(0, 5);
+  document.getElementById('ov-recent-trades').innerHTML = rec.length
+    ? rec.map((t) => `
+      <div style="display:flex;justify-content:space-between;padding:5px 8px;border-radius:6px;background:var(--surface-alt);">
+        <span><strong class="${t.side === 'BUY' ? 'vn-up' : 'vn-down'}">${t.side === 'BUY' ? 'MUA' : 'BÁN'}</strong> <strong>${t.sym}</strong> ${t.qty.toLocaleString('vi-VN')} @ ${formatPrice(t.price)}</span>
+        <span class="muted tabular-nums">${t.dateStr}</span>
+      </div>
+    `).join('')
+    : '<div class="muted">Chưa có lệnh nào khớp.</div>';
+
+  // Top 8 signals
+  const top8 = STOCK_UNIVERSE.map((m) => state.stocks[m.sym]).filter((s) => s?.ind).sort((a, b) => b.score - a.score).slice(0, 8);
+  document.getElementById('tbody-ov-signals').innerHTML = top8.map((st) => {
+    const L = st.ind.latest;
+    const pCls = priceColorClass(L.price, L.ref, L.ceil, L.floor);
+    return `
+      <tr class="row-click" data-jump-sym="${st.meta.sym}">
+        <td><strong>${st.meta.sym}</strong></td>
+        <td class="muted">${st.meta.sector}</td>
+        <td class="text-right tabular-nums ${pCls}"><strong>${formatPrice(L.price)}</strong></td>
+        <td class="text-right tabular-nums ${pCls}">${L.chgPct >= 0 ? '+' : ''}${L.chgPct.toFixed(2)}%</td>
+        <td class="text-right tabular-nums ${L.rs20 >= 0 ? 'vn-up' : 'vn-down'}">${L.rs20 >= 0 ? '+' : ''}${L.rs20.toFixed(1)}%</td>
+        <td class="text-right tabular-nums ${L.volRatio >= 1.25 ? 'vn-up' : ''}">${L.volRatio.toFixed(2)}x</td>
+        <td class="text-right tabular-nums muted">${L.vol20.toFixed(0)}%</td>
+        <td class="text-right tabular-nums">${L.rsi.toFixed(1)}</td>
+        <td class="text-right tabular-nums"><strong>${st.score}</strong></td>
+        <td><span class="badge ${signalBadgeClass(st.signal)}">${st.signal}</span></td>
+        <td class="muted" style="font-size:11px;">${st.reasons.slice(0, 2).join(', ') || '--'}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderTearSheet() {
+  const ts = computeTearSheet(state.dailyLog, state.trades, state.config.initialCapital, state.config.cashYieldPct, state.totalCashYield);
+  document.getElementById('ts-period-badge').textContent = state.dailyLog.length >= 2
+    ? `${state.dailyLog[0].dateStr} → ${state.dailyLog[state.dailyLog.length - 1].dateStr} (${state.dailyLog.length - 1} phiên)`
+    : 'Chưa đủ dữ liệu';
+
+  const tiles = [
+    { lbl: 'Tổng lợi nhuận', val: `${ts.totalReturnPct >= 0 ? '+' : ''}${ts.totalReturnPct.toFixed(2)}%`, sub: `VN-Index: ${ts.vnReturnPct >= 0 ? '+' : ''}${ts.vnReturnPct.toFixed(2)}%`, cls: ts.totalReturnPct >= 0 ? 'vn-up' : 'vn-down' },
+    { lbl: 'Pure Alpha (CP)', val: `${ts.pureStockReturnPct >= 0 ? '+' : ''}${ts.pureStockReturnPct.toFixed(2)}%`, sub: `Lãi tiền mặt: +${ts.cashYieldContribPct.toFixed(2)}%`, cls: ts.pureStockReturnPct >= 0 ? 'vn-up' : 'vn-down' },
+    { lbl: 'CAGR (Năm hóa)', val: `${ts.cagrPct >= 0 ? '+' : ''}${ts.cagrPct.toFixed(2)}%`, sub: `VNI CAGR: ${ts.vnCagrPct >= 0 ? '+' : ''}${ts.vnCagrPct.toFixed(2)}%`, cls: ts.cagrPct >= 0 ? 'vn-up' : 'vn-down' },
+    { lbl: 'Sharpe / Rf', val: `${ts.sharpe.toFixed(2)}`, sub: `Excess Rf: ${ts.sharpeExcessRf.toFixed(2)}`, cls: ts.sharpe >= 1 ? 'vn-up' : ts.sharpe < 0 ? 'vn-down' : '' },
+    { lbl: 'Sortino Ratio', val: `${ts.sortino.toFixed(2)}`, sub: `Downside: ${ts.downsideDevPct.toFixed(1)}%`, cls: ts.sortino >= 1.2 ? 'vn-up' : ts.sortino < 0 ? 'vn-down' : '' },
+    { lbl: 'Calmar Ratio', val: `${ts.calmar.toFixed(2)}`, sub: `Recovery: ${ts.recoveryFactor.toFixed(2)}x`, cls: ts.calmar >= 0.8 ? 'vn-up' : '' },
+    { lbl: 'Ann. Volatility', val: `${ts.annVolPct.toFixed(2)}%`, sub: `Exposure TB: ${ts.avgExposurePct}%`, cls: '' },
+    { lbl: 'Ulcer Index', val: `${ts.ulcerIndex.toFixed(2)}`, sub: `Martin Ratio: ${ts.martinRatio.toFixed(2)}`, cls: '' },
+    { lbl: 'Beta / R²', val: `${ts.beta.toFixed(2)}`, sub: `R²: ${ts.rSquared.toFixed(1)}% · Corr: ${ts.correlation.toFixed(2)}`, cls: '' },
+    { lbl: 'Jensen Alpha', val: `${ts.jensenAlphaPct >= 0 ? '+' : ''}${ts.jensenAlphaPct.toFixed(2)}%`, sub: `Info Ratio: ${ts.informationRatio.toFixed(2)}`, cls: ts.jensenAlphaPct >= 0 ? 'vn-up' : 'vn-down' },
+    { lbl: 'Up / Down Capture', val: `${ts.upCapturePct.toFixed(0)}% / ${ts.downCapturePct.toFixed(0)}%`, sub: 'Tốt khi Up > Down', cls: ts.upCapturePct > ts.downCapturePct ? 'vn-up' : '' },
+    { lbl: 'VaR / CVaR (95%)', val: `${ts.var95Pct.toFixed(2)}%`, sub: `CVaR: ${ts.cvar95Pct.toFixed(2)}% · Tail: ${ts.tailRatio.toFixed(2)}`, cls: 'vn-down' }
+  ];
+  document.getElementById('ts-metrics-grid').innerHTML = tiles.map((t) => `
+    <div class="metric-tile">
+      <div class="m-lbl">${t.lbl}</div>
+      <div class="m-val ${t.cls}">${t.val}</div>
+      <div class="m-sub">${t.sub}</div>
+    </div>
+  `).join('');
+
+  document.getElementById('ts-dd-sub').textContent = `Max DD: ${ts.maxDrawdownPct.toFixed(2)}% · Dài nhất: ${ts.maxDdDuration}p`;
+  destroyChart('underwater');
+  charts.underwater = renderUnderwaterChart(document.getElementById('chart-underwater'), ts.underwater);
+  destroyChart('rolling');
+  charts.rolling = renderRollingChart(document.getElementById('chart-rolling'), ts.rolling);
+
+  // Monthly Heatmap
+  if (!ts.monthlyHeatmap.length) {
+    document.getElementById('ts-monthly-wrap').innerHTML = '<div class="muted" style="padding:18px;text-align:center;">Chưa đủ dữ liệu tháng để lập Heatmap.</div>';
+  } else {
+    const hdr = ['Năm', 'T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'YTD', 'VNI'];
+    const rows = ts.monthlyHeatmap.map((y) => {
+      const cells = [];
+      for (let m = 1; m <= 12; m++) {
+        const v = y.months[m];
+        cells.push(v !== undefined
+          ? `<td class="hm-cell" style="background:${heatColor(v, 7)};">${v >= 0 ? '+' : ''}${v.toFixed(1)}</td>`
+          : '<td class="muted">--</td>');
+      }
+      return `<tr><td><strong>${y.year}</strong></td>${cells.join('')}<td style="background:${heatColor(y.ytd, 20)};font-weight:700;">${y.ytd >= 0 ? '+' : ''}${y.ytd.toFixed(1)}%</td><td class="muted">${y.vnYtd >= 0 ? '+' : ''}${y.vnYtd.toFixed(1)}%</td></tr>`;
+    }).join('');
+    document.getElementById('ts-monthly-wrap').innerHTML = `<table class="hm-table"><thead><tr>${hdr.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>`;
+  }
+
+  // IS / OOS table
+  if (ts.isOos?.inSample && ts.isOos?.outOfSample) {
+    const mkRow = (lbl, seg) => `
+      <tr>
+        <td><strong>${lbl}</strong><div class="muted" style="font-size:10px;">${seg.label}</div></td>
+        <td class="text-right tabular-nums ${seg.retPct >= 0 ? 'vn-up' : 'vn-down'}"><strong>${seg.retPct >= 0 ? '+' : ''}${seg.retPct.toFixed(2)}%</strong></td>
+        <td class="text-right tabular-nums muted">${seg.vnPct >= 0 ? '+' : ''}${seg.vnPct.toFixed(2)}%</td>
+        <td class="text-right tabular-nums"><strong>${seg.sharpe.toFixed(2)}</strong></td>
+        <td class="text-right tabular-nums vn-down">${seg.maxDdPct.toFixed(2)}%</td>
+        <td class="text-right tabular-nums">${seg.trades} (${seg.winRate}%)</td>
+      </tr>
+    `;
+    document.getElementById('ts-isoos-wrap').innerHTML = `
+      <table><thead><tr><th>Phân đoạn</th><th class="text-right">Bot %</th><th class="text-right">VNI %</th><th class="text-right">Sharpe</th><th class="text-right">Max DD</th><th class="text-right">Lệnh (WR)</th></tr></thead>
+      <tbody>${mkRow('In-Sample (60%)', ts.isOos.inSample)}${mkRow('Out-of-Sample (40%)', ts.isOos.outOfSample)}</tbody></table>
+    `;
+  } else {
+    document.getElementById('ts-isoos-wrap').innerHTML = '<div class="muted" style="padding:12px;">Cần tối thiểu 40 phiên để tách IS/OOS.</div>';
+  }
+
+  // Trade Diagnostics
+  document.getElementById('ts-trade-stats').innerHTML = [
+    { lbl: 'Win Rate (RT)', val: `${ts.winRatePct.toFixed(1)}%`, sub: `${ts.roundTrips.length} round-trip` },
+    { lbl: 'Profit Factor', val: `${ts.profitFactor.toFixed(2)}`, sub: `Payoff: ${ts.payoffRatio.toFixed(2)}` },
+    { lbl: 'Expectancy / Lệnh', val: `${ts.expectancyPct >= 0 ? '+' : ''}${ts.expectancyPct.toFixed(2)}%`, sub: `${formatShortVND(ts.expectancyVnd)}` },
+    { lbl: 'Avg Hold / Turnover', val: `${ts.avgHoldDays.toFixed(1)}p`, sub: `${ts.turnoverRatio.toFixed(1)}x/năm · Kelly ${(ts.kellyPct / 2).toFixed(1)}%` },
+    { lbl: 'TB Thắng / Thua', val: `+${ts.avgWinPct.toFixed(1)}%`, sub: `${ts.avgLossPct.toFixed(1)}%` },
+    { lbl: 'Chuỗi Thắng / Thua', val: `${ts.maxWinStreak} / ${ts.maxLossStreak}`, sub: 'Liên tiếp tối đa' },
+    { lbl: 'Omega Ratio', val: `${ts.omega.toFixed(2)}`, sub: `Skew: ${ts.skewness}` },
+    { lbl: 'Ngày Tốt / Xấu nhất', val: `+${ts.bestDayPct.toFixed(2)}%`, sub: `${ts.worstDayPct.toFixed(2)}%` }
+  ].map((t) => `<div class="metric-tile"><div class="m-lbl">${t.lbl}</div><div class="m-val">${t.val}</div><div class="m-sub">${t.sub}</div></div>`).join('');
+
+  // Monte Carlo
+  if (ts.monteCarlo) {
+    const mc = ts.monteCarlo;
+    document.getElementById('ts-mc-badge').textContent = `${mc.sims} paths · ${mc.horizonDays}p tới`;
+    const maxCnt = Math.max(1, ...mc.histogram.map((b) => b.count));
+    const barsHtml = mc.histogram.map((b) => {
+      const h = Math.max(4, Math.round((b.count / maxCnt) * 100));
+      const bg = b.lo >= 0 ? 'var(--up)' : b.hi <= 0 ? 'var(--down)' : 'var(--ref)';
+      return `<div class="mc-bar" style="height:${h}%;background:${bg};opacity:0.85;" title="${b.lo}% → ${b.hi}%: ${b.count} kịch bản"></div>`;
+    }).join('');
+    document.getElementById('ts-mc-wrap').innerHTML = `
+      <div class="mc-bars">${barsHtml}</div>
+      <div style="display:flex;justify-content:space-between;font-size:10px;margin-top:4px;" class="muted tabular-nums">
+        <span>P5: ${mc.p5 >= 0 ? '+' : ''}${mc.p5}%</span>
+        <span>P25: ${mc.p25 >= 0 ? '+' : ''}${mc.p25}%</span>
+        <strong>P50: ${mc.p50 >= 0 ? '+' : ''}${mc.p50}%</strong>
+        <span>P75: ${mc.p75 >= 0 ? '+' : ''}${mc.p75}%</span>
+        <span>P95: ${mc.p95 >= 0 ? '+' : ''}${mc.p95}%</span>
+      </div>
+      <div class="metric-grid" style="margin-top:10px;">
+        <div class="metric-tile"><div class="m-lbl">Xác suất có lãi</div><div class="m-val vn-up">${mc.probProfit}%</div></div>
+        <div class="metric-tile"><div class="m-lbl">XS DD ≤ -10%</div><div class="m-val vn-ref">${mc.probDd10}%</div></div>
+        <div class="metric-tile"><div class="m-lbl">XS DD ≤ -15%</div><div class="m-val vn-down">${mc.probDd15}%</div></div>
+        <div class="metric-tile"><div class="m-lbl">DD xấu nhất (P5)</div><div class="m-val vn-down">${mc.worstDdP5}%</div></div>
+      </div>
+    `;
+  } else {
+    document.getElementById('ts-mc-badge').textContent = 'Cần ≥ 20 phiên';
+    document.getElementById('ts-mc-wrap').innerHTML = '<div class="muted" style="padding:18px;text-align:center;">Chạy Backtest ≥ 20 phiên để xem phân phối Monte Carlo.</div>';
+  }
+
+  // Exit Breakdown & Attribution
+  document.getElementById('ts-exit-wrap').innerHTML = ts.exitBreakdown.length
+    ? `<table><thead><tr><th>Lý do thoát</th><th class="text-right">SL</th><th class="text-right">WR</th><th class="text-right">TB %</th><th class="text-right">Tổng P&amp;L</th></tr></thead><tbody>${ts.exitBreakdown.map((e) => `
+      <tr><td><strong>${e.category}</strong></td><td class="text-right tabular-nums">${e.count}</td><td class="text-right tabular-nums">${e.winRate.toFixed(0)}%</td><td class="text-right tabular-nums ${e.avgPct >= 0 ? 'vn-up' : 'vn-down'}">${e.avgPct >= 0 ? '+' : ''}${e.avgPct.toFixed(2)}%</td><td class="text-right tabular-nums ${e.totalPnL >= 0 ? 'vn-up' : 'vn-down'}"><strong>${formatShortVND(e.totalPnL)}</strong></td></tr>
+    `).join('')}</tbody></table>`
+    : '<div class="muted" style="padding:12px;">Chưa có lệnh bán nào để thống kê.</div>';
+
+  if (ts.tickerAttribution.length) {
+    const top3 = ts.tickerAttribution.slice(0, 3);
+    const bot3 = [...ts.tickerAttribution].reverse().slice(0, 3).filter((x) => x.totalPnL < 0);
+    document.getElementById('ts-attrib-wrap').innerHTML = `
+      <div class="info-box" style="display:flex;flex-wrap:wrap;gap:12px;justify-content:space-between;">
+        <div><strong class="vn-up">Top đóng góp lãi:</strong> ${top3.map((x) => `${x.sym} (${x.totalPnL >= 0 ? '+' : ''}${formatShortVND(x.totalPnL)})`).join(' · ')}</div>
+        ${bot3.length ? `<div><strong class="vn-down">Kéo giảm nhiều nhất:</strong> ${bot3.map((x) => `${x.sym} (${formatShortVND(x.totalPnL)})`).join(' · ')}</div>` : ''}
+      </div>
+    `;
+  } else {
+    document.getElementById('ts-attrib-wrap').innerHTML = '';
+  }
+}
+
+async function runLabComparison() {
+  const btn = document.getElementById('btn-run-compare');
+  btn.disabled = true;
+  btn.textContent = 'Đang chạy 8 chiến lược...';
+  try {
+    const days = parseInt(document.getElementById('sel-lab-horizon').value, 10) || 480;
+    const ds = await fetchRealHistory(days);
+    readConfigInputs();
+    const runs = runStrategyComparison(ds, {
+      ...state.config,
+      execMode: state.config.execMode,
+      slippageBps: state.config.slippageBps
+    });
+    lastCompareRuns = runs;
+    lastCompareVnLog = runs[0]?.dailyLog || [];
+    renderLabComparison();
+  } catch (err) {
+    console.error('Compare error:', err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '⚡ Chạy So Sánh 8 Chiến Lược';
+  }
+}
+
+function renderLabComparison() {
+  if (!lastCompareRuns) return;
+  destroyChart('compare');
+  charts.compare = renderStrategyCompareChart(
+    document.getElementById('chart-compare'),
+    document.getElementById('legend-compare'),
+    lastCompareRuns,
+    lastCompareVnLog
+  );
+
+  const enriched = lastCompareRuns.map((r) => ({
+    ...r,
+    ts: computeTearSheet(r.dailyLog, r.trades, r.initialCapital, r.cashYieldPct, r.totalCashYield)
+  })).sort((a, b) => b.ts.sharpe - a.ts.sharpe);
+
+  document.getElementById('tbody-lab-compare').innerHTML = enriched.map((r) => {
+    const t = r.ts;
+    const badge = r.id === state.config.strategy ? ' <span class="tag-pro">ĐANG DÙNG</span>' : '';
+    return `
+      <tr>
+        <td><strong>${r.name}</strong>${badge}</td>
+        <td class="text-right tabular-nums ${t.totalReturnPct >= 0 ? 'vn-up' : 'vn-down'}"><strong>${t.totalReturnPct >= 0 ? '+' : ''}${t.totalReturnPct.toFixed(2)}%</strong></td>
+        <td class="text-right tabular-nums ${t.pureStockReturnPct >= 0 ? 'vn-up' : 'vn-down'}">${t.pureStockReturnPct >= 0 ? '+' : ''}${t.pureStockReturnPct.toFixed(2)}%</td>
+        <td class="text-right tabular-nums vn-down">${t.maxDrawdownPct.toFixed(2)}%</td>
+        <td class="text-right tabular-nums"><strong>${t.sharpe.toFixed(2)}</strong></td>
+        <td class="text-right tabular-nums">${t.sortino.toFixed(2)}</td>
+        <td class="text-right tabular-nums">${t.calmar.toFixed(2)}</td>
+        <td class="text-right tabular-nums">${t.winRatePct.toFixed(1)}%</td>
+        <td class="text-right tabular-nums">${t.profitFactor.toFixed(2)}</td>
+        <td class="text-right tabular-nums">${t.roundTrips.length}</td>
+        <td class="text-right tabular-nums">${t.avgExposurePct}%</td>
+        <td class="text-right tabular-nums">${t.isOos ? `${t.isOos.inSample.sharpe} / ${t.isOos.outOfSample.sharpe}` : '--'}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function runLabFactors() {
+  const btn = document.getElementById('btn-run-factors');
+  btn.disabled = true;
+  btn.textContent = 'Đang tính IC/IR...';
+  try {
+    const days = parseInt(document.getElementById('sel-lab-horizon').value, 10) || 480;
+    const fwd = parseInt(document.getElementById('sel-factor-fwd').value, 10) || 10;
+    const ds = await fetchRealHistory(days);
+    lastFactorLab = computeFactorLab(ds, fwd);
+    renderLabFactors();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🧪 Tính IC / IR';
+  }
+}
+
+function renderLabFactors() {
+  if (!lastFactorLab || !lastFactorLab.ready) return;
+  document.getElementById('factor-lab-meta').textContent =
+    `Mẫu dữ liệu thật: ${lastFactorLab.dateRange} · ${lastFactorLab.observations} kỳ lấy mẫu · Forward ${lastFactorLab.forwardDays} phiên · 36 mã HOSE`;
+  document.getElementById('tbody-factor-lab').innerHTML = lastFactorLab.factors.map((f) => {
+    const icCls = f.icMean >= 2 ? 'vn-up' : f.icMean <= -2 ? 'vn-down' : '';
+    const qHtml = f.quantiles.map((q, idx) => `
+      <div class="q-cell" style="background:${heatColor(q, 2.5)};" title="Nhóm Q${idx + 1}: ${q >= 0 ? '+' : ''}${q}%">${q >= 0 ? '+' : ''}${q}%</div>
+    `).join('');
+    return `
+      <tr>
+        <td><strong>${f.name}</strong><div class="muted" style="font-size:10px;">${f.hint}</div></td>
+        <td class="text-right tabular-nums ${icCls}"><strong>${f.icMean >= 0 ? '+' : ''}${f.icMean.toFixed(2)}%</strong></td>
+        <td class="text-right tabular-nums muted">${f.icStd.toFixed(2)}%</td>
+        <td class="text-right tabular-nums ${f.icIr >= 0.15 ? 'vn-up' : f.icIr <= -0.15 ? 'vn-down' : ''}"><strong>${f.icIr >= 0 ? '+' : ''}${f.icIr.toFixed(2)}</strong></td>
+        <td class="text-right tabular-nums">${f.winIcPct.toFixed(1)}%</td>
+        <td class="text-right tabular-nums ${f.spreadQ5Q1 >= 0 ? 'vn-up' : 'vn-down'}"><strong>${f.spreadQ5Q1 >= 0 ? '+' : ''}${f.spreadQ5Q1.toFixed(2)}%</strong></td>
+        <td><div class="q-bars">${qHtml}</div></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderHeatmapAndRisk() {
+  const sectors = computeSectorHeatmap(state);
+  document.getElementById('sector-treemap').innerHTML = sectors.map((sec) => `
+    <div class="sec-tile" style="background:${heatColor(sec.weightedChg, 5)};">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;">
+        <strong style="font-size:13px;">${sec.sector}</strong>
+        <span class="tabular-nums ${sec.weightedChg >= 0 ? 'vn-up' : 'vn-down'}" style="font-weight:700;">${sec.weightedChg >= 0 ? '+' : ''}${sec.weightedChg.toFixed(2)}%</span>
+      </div>
+      <div class="muted tabular-nums" style="font-size:11px;white-space:nowrap;">
+        20p: <strong class="${sec.avgRet20 >= 0 ? 'vn-up' : 'vn-down'}">${sec.avgRet20 >= 0 ? '+' : ''}${sec.avgRet20.toFixed(1)}%</strong> · &gt;MA20: ${sec.breadthPct}% · GTGD: ${sec.totalTurnover.toFixed(0)}&nbsp;tỷ
+      </div>
+      <div class="sec-chips">
+        ${sec.stocks.map((st) => `
+          <span class="sec-chip" data-jump-sym="${st.sym}" style="background:${heatColor(st.chgPct, 6)};color:var(--fg);">
+            ${st.sym} ${st.chgPct >= 0 ? '+' : ''}${st.chgPct.toFixed(1)}%
+          </span>
+        `).join('')}
       </div>
     </div>
   `).join('');
 
-  const recentEl = document.getElementById('recent-orders');
-  if (state.trades.length === 0) {
-    recentEl.innerHTML = isLiveDailyMode(state.config.scenario)
-      ? '<div class="muted" style="text-align:center;padding:16px 0;">Chưa có lệnh nào khớp. Bấm <strong>⚡ Chốt phiên &amp; Chạy Bot hôm nay</strong> để Bot quét ngay phiên hiện tại, hoặc sang ngày mai sau 14:50 hệ thống sẽ tự khớp lệnh thật!</div>'
-      : '<div class="muted" style="text-align:center;padding:16px 0;">Chưa có lệnh nào. Bấm <strong>+1 Phiên</strong>, <strong>⚡ Chạy hết kỳ</strong> hoặc <strong>▶ Chạy Tự Động</strong> để kiểm chứng lịch sử thật.</div>';
-  } else {
-    const last5 = [...state.trades].reverse().slice(0, 5);
-    recentEl.innerHTML = last5.map((t) => `
-      <div class="info-box" style="padding:9px 11px;">
-        <div class="panel-header tabular-nums">
-          <div class="row-group">
-            <span class="badge ${t.side === 'BUY' ? 'badge-up' : 'badge-down'}">${t.side === 'BUY' ? 'MUA' : 'BÁN'}</span>
-            <strong>${t.sym}</strong>
-            <span>${t.qty.toLocaleString('vi-VN')} cp @ ${formatPrice(t.price)}</span>
-          </div>
-          <span class="muted">${t.dateStr}</span>
-        </div>
-        <div class="panel-header" style="margin-top:5px;">
-          <span class="muted">${t.reason}</span>
-          ${t.realizedPnL !== null ? `<strong class="tabular-nums ${t.realizedPnL >= 0 ? 'vn-up' : 'vn-down'}">${t.realizedPnL >= 0 ? '+' : ''}${formatShortVND(t.realizedPnL)} (${t.realizedPct >= 0 ? '+' : ''}${t.realizedPct.toFixed(1)}%)</strong>` : ''}
-        </div>
-      </div>
+  // Correlation matrix (held positions, or top 8 scores if flat)
+  const snap = getPortfolioSnapshot(state);
+  const corrSyms = snap.positions.length >= 2
+    ? snap.positions.map((p) => p.sym)
+    : STOCK_UNIVERSE.map((m) => state.stocks[m.sym]).filter((s) => s?.ind).sort((a, b) => b.score - a.score).slice(0, 8).map((s) => s.meta.sym);
+
+  const cm = computeCorrelationMatrix(state, corrSyms, 60);
+  const badge = document.getElementById('corr-avg-badge');
+  badge.textContent = `Corr TB: ${cm.avgPairwise.toFixed(2)}`;
+  badge.className = `badge ${cm.avgPairwise > 0.65 ? 'badge-down' : cm.avgPairwise < 0.45 ? 'badge-up' : ''} tabular-nums`;
+
+  if (cm.syms.length >= 2) {
+    const thead = `<tr><th></th>${cm.syms.map((s) => `<th>${s}</th>`).join('')}</tr>`;
+    const tbody = cm.matrix.map((row, i) => `
+      <tr>
+        <td><strong>${cm.syms[i]}</strong></td>
+        ${row.map((v, j) => `<td style="background:${i === j ? 'var(--surface-alt)' : corrColor(v)};">${v.toFixed(2)}</td>`).join('')}
+      </tr>
     `).join('');
+    document.getElementById('corr-matrix-wrap').innerHTML = `<table class="corr-table"><thead>${thead}</thead><tbody>${tbody}</tbody></table>`;
   }
 
-  const top6 = STOCK_UNIVERSE.map((m) => state.stocks[m.sym]).sort((a, b) => b.score - a.score).slice(0, 6);
-  document.getElementById('top-signals').innerHTML = top6.map((st) => {
-    const L = st.ind.latest;
-    const cCls = getVnColorClass(L.price, L.ref, L.ceil, L.floor);
-    return `
-      <div class="info-box row-click panel-header" style="padding:8px 11px;" data-open-sym="${st.meta.sym}">
-        <div class="row-group">
-          <strong style="width:40px;">${st.meta.sym}</strong>
-          <span class="muted">${st.meta.sector}</span>
-          <strong class="tabular-nums ${cCls}">${formatPrice(L.price)} (${L.chgPct >= 0 ? '+' : ''}${L.chgPct.toFixed(2)}%)</strong>
+  // Sector Exposure vs Cap
+  const cap = Number(state.config.maxSectorWeightPct || 40);
+  document.getElementById('sec-cap-badge').textContent = `Trần: ${cap}% / ${state.config.maxSectorPositions} mã`;
+  const expEntries = Object.entries(snap.sectorValues || {}).sort((a, b) => b[1] - a[1]);
+  document.getElementById('sector-exposure-bars').innerHTML = expEntries.length
+    ? expEntries.map(([sec, val]) => {
+      const pct = snap.nav > 0 ? (val / snap.nav) * 100 : 0;
+      const cnt = snap.sectorCounts[sec] || 0;
+      const over = pct > cap || cnt > state.config.maxSectorPositions;
+      return `
+        <div>
+          <div style="display:flex;justify-content:space-between;font-size:12px;">
+            <span><strong>${sec}</strong> (${cnt}/${state.config.maxSectorPositions} mã)</span>
+            <span class="tabular-nums ${over ? 'vn-down' : ''}"><strong>${pct.toFixed(1)}%</strong> / ${cap}%</span>
+          </div>
+          <div class="progress-track" style="height:8px;"><div class="progress-fill" style="width:${Math.min(100, (pct / cap) * 100)}%;background:${over ? 'var(--down)' : 'var(--primary)'};"></div></div>
         </div>
-        <div class="row-group tabular-nums">
-          <span class="muted">RSI ${L.rsi.toFixed(0)}</span>
-          <span class="badge ${st.score >= 74 ? 'vn-up' : st.score <= 35 ? 'vn-down' : ''}">${st.score}/100</span>
-        </div>
-      </div>
-    `;
-  }).join('');
-
-  document.querySelectorAll('[data-open-sym]').forEach((el) => {
-    el.addEventListener('click', () => {
-      selectedSym = el.dataset.openSym;
-      switchTab('market');
-      renderMarketTable();
-      renderStockChart();
-      renderManualTicket();
-    });
-  });
+      `;
+    }).join('')
+    : '<div class="muted" style="padding:16px;text-align:center;">Đang giữ 100% tiền mặt — rủi ro tập trung ngành = 0%.</div>';
 }
 
-function renderMarketTable() {
-  const filterSec = document.getElementById('filter-sector').value;
-  const rows = STOCK_UNIVERSE
-    .map((m) => state.stocks[m.sym])
-    .filter((st) => filterSec === 'ALL' || st.meta.sector === filterSec)
-    .sort((a, b) => b.score - a.score);
+function renderMarket() {
+  const st = state.stocks[selectedSym];
+  if (!st || !st.ind) return;
+  const L = st.ind.latest;
+  const symSel = document.getElementById('sel-chart-sym');
+  if (!symSel.options.length) {
+    symSel.innerHTML = STOCK_UNIVERSE.map((m) => `<option value="${m.sym}">${m.sym} — ${m.sector}</option>`).join('');
+  }
+  symSel.value = selectedSym;
+  document.getElementById('stk-chart-title').textContent = `Biểu Đồ TradingView · ${selectedSym} (${st.meta.name})`;
+  document.getElementById('stk-chart-sub').textContent = `${st.meta.sector} · Điểm Quant: ${st.score}/100 (${st.signal}) · RS20: ${L.rs20 >= 0 ? '+' : ''}${L.rs20.toFixed(1)}% · Vol20: ${L.vol20.toFixed(0)}%/năm`;
 
-  document.getElementById('tbody-market').innerHTML = rows.map((st) => {
-    const L = st.ind.latest;
-    const cCls = getVnColorClass(L.price, L.ref, L.ceil, L.floor);
-    const isSel = st.meta.sym === selectedSym;
-    const isHeld = !!state.holdings[st.meta.sym];
-    const sigCls = st.signal === 'MUA MẠNH' ? 'vn-up' : st.signal === 'THEO DÕI MUA' ? 'vn-up' : st.signal === 'YẾU / BÁN' ? 'vn-down' : 'muted';
-    const tag = L.price >= L.ceil ? '<span class="badge-ceil">CE</span>' : L.price <= L.floor ? '<span class="badge-floor">FL</span>' : '';
+  const symTrades = state.trades.filter((t) => t.sym === selectedSym);
+  destroyChart('stock');
+  charts.stock = renderStockChart(
+    document.getElementById('chart-stock'),
+    document.getElementById('chart-stock-sub'),
+    document.getElementById('legend-stock'),
+    document.getElementById('legend-stock-sub'),
+    st.bars,
+    st.ind,
+    symTrades,
+    subChartMode
+  );
 
+  const pCls = priceColorClass(L.price, L.ref, L.ceil, L.floor);
+  document.getElementById('stk-stats-box').innerHTML = `
+    <div style="display:flex;justify-content:space-between;"><span class="${pCls}" style="font-size:17px;font-weight:700;">${formatPrice(L.price)}</span><span class="${pCls}">${L.chgPct >= 0 ? '+' : ''}${L.chgPct.toFixed(2)}%</span></div>
+    <div class="muted" style="font-size:11px;margin-top:4px;">TC: <span class="vn-ref">${formatPrice(L.ref)}</span> · Trần: <span class="vn-ceil">${formatPrice(L.ceil)}</span> · Sàn: <span class="vn-floor">${formatPrice(L.floor)}</span></div>
+    <div style="font-size:11px;margin-top:4px;">ATR(14): <strong>${formatPrice(L.atr)}</strong> (${L.atrPct.toFixed(1)}%) · RSI: <strong>${L.rsi.toFixed(1)}</strong> · Vol: <strong>${L.volRatio.toFixed(2)}x</strong></div>
+  `;
+  document.getElementById('stk-reasons-box').innerHTML = `<strong>Lý do chấm điểm (${st.score}/100):</strong><br>${st.reasons.length ? st.reasons.map((r) => '• ' + r).join('<br>') : 'Không có tín hiệu nổi bật.'}`;
+  renderOrderEstimate();
+
+  // Scanner table
+  const q = (document.getElementById('inp-mkt-search').value || '').trim().toUpperCase();
+  const sec = document.getElementById('sel-sector-filter').value;
+  const rows = STOCK_UNIVERSE.filter((m) => {
+    if (sec !== 'ALL' && m.sector !== sec) return false;
+    if (q && !m.sym.includes(q) && !m.name.toUpperCase().includes(q)) return false;
+    return true;
+  }).map((m) => state.stocks[m.sym]).filter((s) => s?.ind).sort((a, b) => b.score - a.score);
+
+  document.getElementById('tbody-scanner').innerHTML = rows.map((s) => {
+    const x = s.ind.latest;
+    const c = priceColorClass(x.price, x.ref, x.ceil, x.floor);
     return `
-      <tr class="row-click ${isSel ? 'row-selected' : ''}" data-select-sym="${st.meta.sym}">
-        <td><strong>${st.meta.sym}</strong> ${isHeld ? '<span class="badge badge-up" style="padding:1px 6px;font-size:11px;">Đang giữ</span>' : ''}</td>
-        <td class="muted">${st.meta.sector}</td>
-        <td class="text-right vn-ref">${formatPrice(L.ref)}</td>
-        <td class="text-right ${cCls}"><strong>${formatPrice(L.price)}</strong>${tag}</td>
-        <td class="text-right ${cCls}"><strong>${L.chgPct >= 0 ? '+' : ''}${L.chgPct.toFixed(2)}%</strong></td>
-        <td class="text-right">${(L.volume / 1000).toLocaleString('vi-VN', { maximumFractionDigits: 0 })}</td>
-        <td class="text-right" style="${L.volRatio >= 1.4 ? 'font-weight:700;color:var(--chart-1);' : ''}">${L.volRatio.toFixed(2)}x</td>
-        <td class="text-right ${L.rsi > 72 ? 'vn-down' : L.rsi < 35 ? 'vn-up' : ''}">${L.rsi.toFixed(1)}</td>
-        <td class="text-right ${L.macdHist >= 0 ? 'vn-up' : 'vn-down'}">${L.macdHist >= 0 ? '+' : ''}${L.macdHist.toFixed(0)}</td>
-        <td class="text-right"><strong>${st.score}</strong></td>
-        <td class="${sigCls}"><strong>${st.signal}</strong></td>
+      <tr class="row-click ${s.meta.sym === selectedSym ? 'row-selected' : ''}" data-sym="${s.meta.sym}">
+        <td><strong>${s.meta.sym}</strong></td>
+        <td class="muted">${s.meta.sector}</td>
+        <td class="text-right tabular-nums vn-ref">${formatPrice(x.ref)}</td>
+        <td class="text-right tabular-nums ${c}"><strong>${formatPrice(x.price)}</strong></td>
+        <td class="text-right tabular-nums ${c}">${x.chgPct >= 0 ? '+' : ''}${x.chgPct.toFixed(2)}%</td>
+        <td class="text-right tabular-nums ${x.rs20 >= 0 ? 'vn-up' : 'vn-down'}">${x.rs20 >= 0 ? '+' : ''}${x.rs20.toFixed(1)}%</td>
+        <td class="text-right tabular-nums ${x.volRatio >= 1.25 ? 'vn-up' : ''}">${x.volRatio.toFixed(2)}x</td>
+        <td class="text-right tabular-nums muted">${x.vol20.toFixed(0)}%</td>
+        <td class="text-right tabular-nums">${x.rsi.toFixed(1)}</td>
+        <td class="text-right tabular-nums ${x.macdHist >= 0 ? 'vn-up' : 'vn-down'}">${x.macdHist.toFixed(0)}</td>
+        <td class="text-right tabular-nums"><strong>${s.score}</strong></td>
+        <td><span class="badge ${signalBadgeClass(s.signal)}">${s.signal}</span></td>
       </tr>
     `;
   }).join('');
-
-  document.querySelectorAll('[data-select-sym]').forEach((tr) => {
-    tr.addEventListener('click', () => {
-      selectedSym = tr.dataset.selectSym;
-      renderMarketTable();
-      renderStockChart();
-      renderManualTicket();
-    });
-  });
 }
 
-function renderManualTicket() {
+function renderOrderEstimate() {
   const st = state.stocks[selectedSym];
-  const L = st.ind.latest;
-  const sum = getHoldingSummary(state, selectedSym);
-
-  document.getElementById('manual-sym').textContent = selectedSym;
-  document.getElementById('manual-price').textContent = formatVND(L.price);
-  document.getElementById('manual-cash').textContent = formatVND(state.cash);
-  document.getElementById('manual-held').textContent = sum
-    ? `${sum.totalQty.toLocaleString('vi-VN')} / ${sum.availQty.toLocaleString('vi-VN')} cp`
-    : '0 / 0 cp';
-
-  const qty = Math.max(0, Math.floor((parseInt(document.getElementById('manual-qty').value, 10) || 0) / 100) * 100);
-  const gross = qty * L.price;
+  if (!st?.ind) return;
+  const qty = Math.floor((parseInt(document.getElementById('inp-order-qty').value, 10) || 0) / 100) * 100;
+  const px = st.ind.latest.price;
+  const gross = qty * px;
   const fee = Math.round(gross * state.config.feeRate);
   const tax = manualSide === 'SELL' ? Math.round(gross * SELL_TAX_RATE) : 0;
-  const total = manualSide === 'BUY' ? gross + fee : gross - fee - tax;
-
-  document.getElementById('manual-est-val').textContent = formatVND(gross);
-  document.getElementById('manual-est-fee').textContent = formatVND(fee + tax);
-  document.getElementById('manual-est-total').textContent = formatVND(total);
-
-  const btnBuy = document.getElementById('btn-side-buy');
-  const btnSell = document.getElementById('btn-side-sell');
-  const btnSub = document.getElementById('btn-submit-manual');
-  if (manualSide === 'BUY') {
-    btnBuy.className = 'btn btn-success';
-    btnSell.className = 'btn';
-    btnSub.textContent = `Xác Nhận Đặt Lệnh MUA ${selectedSym}`;
-  } else {
-    btnSell.className = 'btn btn-danger';
-    btnBuy.className = 'btn';
-    btnSub.textContent = `Xác Nhận Đặt Lệnh BÁN ${selectedSym}`;
-  }
+  const h = getHoldingSummary(state, selectedSym);
+  const extra = manualSide === 'BUY'
+    ? `Sức mua: ${formatShortVND(state.cash)}`
+    : `Khả dụng: ${h ? h.availQty.toLocaleString('vi-VN') : 0} cp`;
+  document.getElementById('order-est').textContent = `GT: ${formatVND(gross)} · Phí/thuế: ${formatVND(fee + tax)} · ${extra}`;
 }
 
 function renderPortfolio() {
   const snap = getPortfolioSnapshot(state);
-  const totCost = snap.positions.reduce((a, p) => a + p.totalCostBasis, 0);
-  const totPnl = snap.stockValue - totCost;
-  const totPct = totCost > 0 ? (totPnl / totCost) * 100 : 0;
-
-  document.getElementById('portfolio-totals').innerHTML = `
-    Tổng GT Cổ phiếu: <strong>${formatVND(snap.stockValue)}</strong> ·
-    Lãi/Lỗ tạm tính: <strong class="${totPnl >= 0 ? 'vn-up' : 'vn-down'}">${totPnl >= 0 ? '+' : ''}${formatVND(totPnl)} (${totPct >= 0 ? '+' : ''}${totPct.toFixed(2)}%)</strong>
-  `;
-
-  const tbody = document.getElementById('tbody-portfolio');
-  if (snap.positions.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px;">Danh mục đang nắm giữ 100% tiền mặt (${formatVND(state.cash)}).</td></tr>`;
+  document.getElementById('pos-summary-badge').textContent = `${snap.positions.length} vị thế · CP ${snap.exposurePct.toFixed(1)}%`;
+  const tbody = document.getElementById('tbody-holdings');
+  if (!snap.positions.length) {
+    tbody.innerHTML = '<tr><td colspan="10" class="muted" style="text-align:center;padding:22px;">Chưa nắm giữ cổ phiếu nào — đang giữ 100% tiền mặt.</td></tr>';
     return;
   }
-
-  tbody.innerHTML = snap.positions.sort((a, b) => b.mktVal - a.mktVal).map((p) => `
-    <tr class="row-click">
-      <td><strong style="color:var(--chart-1);cursor:pointer;" data-port-sym="${p.sym}">${p.sym}</strong></td>
-      <td class="text-right"><strong>${p.totalQty.toLocaleString('vi-VN')}</strong></td>
-      <td class="text-right ${p.availQty > 0 ? 'vn-up' : 'muted'}"><strong>${p.availQty.toLocaleString('vi-VN')}</strong></td>
-      <td class="text-right muted">${p.pendingQty.toLocaleString('vi-VN')}</td>
-      <td class="text-right">${formatPrice(p.avgCost)}</td>
-      <td class="text-right"><strong>${formatPrice(p.price)}</strong></td>
-      <td class="text-right"><strong>${formatVND(p.mktVal)}</strong></td>
-      <td class="text-right ${p.pnl >= 0 ? 'vn-up' : 'vn-down'}"><strong>${p.pnl >= 0 ? '+' : ''}${formatVND(p.pnl)} (${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(2)}%)</strong></td>
-      <td class="text-right muted">${formatPrice(p.stopPrice)}</td>
-      <td class="text-right">
-        ${p.availQty >= 100
-          ? `<button class="btn btn-danger" style="padding:3px 9px;" data-quick-sell="${p.sym}">Bán hết</button>`
-          : '<span class="muted">Chờ T+2.5</span>'}
-      </td>
-    </tr>
-  `).join('');
-
-  document.querySelectorAll('[data-port-sym]').forEach((el) => {
-    el.addEventListener('click', () => {
-      selectedSym = el.dataset.portSym;
-      switchTab('market');
-      renderMarketTable();
-      renderStockChart();
-      renderManualTicket();
-    });
-  });
-
-  document.querySelectorAll('[data-quick-sell]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const sym = btn.dataset.quickSell;
-      const sum = getHoldingSummary(state, sym);
-      if (!sum || sum.availQty < 100) return;
-      const res = executeSell(state, sym, sum.availQty, 'TAY', 'Chốt vị thế thủ công từ Danh mục');
-      if (res.ok) {
-        const updatedLog = updateCurrentDayLogAfterManual(state);
-        renderAll();
-        await persistIncremental([res.trade], [updatedLog]);
-      }
-    });
-  });
+  tbody.innerHTML = snap.positions.map((p) => {
+    const wt = snap.nav > 0 ? (p.mktVal / snap.nav) * 100 : 0;
+    const pCls = p.pnl >= 0 ? 'vn-up' : 'vn-down';
+    return `
+      <tr>
+        <td><strong>${p.sym}</strong> <span class="muted" style="font-size:10px;">${p.entryTag}</span></td>
+        <td class="muted">${p.sector}</td>
+        <td class="text-right tabular-nums">${p.totalQty.toLocaleString('vi-VN')}</td>
+        <td class="text-right tabular-nums">${p.availQty.toLocaleString('vi-VN')} / <span class="muted">${p.pendingQty.toLocaleString('vi-VN')}</span></td>
+        <td class="text-right tabular-nums">${formatPrice(p.avgCost)}</td>
+        <td class="text-right tabular-nums"><strong>${formatPrice(p.price)}</strong></td>
+        <td class="text-right tabular-nums">${formatShortVND(p.mktVal)} (${wt.toFixed(1)}%)</td>
+        <td class="text-right tabular-nums ${pCls}"><strong>${p.pnl >= 0 ? '+' : ''}${formatShortVND(p.pnl)} (${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(2)}%)</strong></td>
+        <td class="text-right tabular-nums muted">${formatPrice(p.stopPrice)} / ${formatPrice(p.peakPrice)}</td>
+        <td class="text-right"><button class="btn btn-quick-sell" data-sym="${p.sym}" ${p.availQty < 100 ? 'disabled' : ''}>Bán hết</button></td>
+      </tr>
+    `;
+  }).join('');
 }
 
-function renderTrades() {
-  const sideFilter = document.getElementById('filter-trade-side').value;
-  const symFilter = document.getElementById('filter-trade-sym').value.trim().toUpperCase();
-
-  const filtered = [...state.trades].reverse().filter((t) => {
-    if (sideFilter !== 'ALL' && t.side !== sideFilter) return false;
-    if (symFilter && !t.sym.includes(symFilter)) return false;
+function renderTradesAndDaily() {
+  const sideF = document.getElementById('sel-trade-side').value;
+  const symF = (document.getElementById('inp-trade-sym').value || '').trim().toUpperCase();
+  const list = [...state.trades].reverse().filter((t) => {
+    if (sideF !== 'ALL' && t.side !== sideF) return false;
+    if (symF && !t.sym.includes(symF)) return false;
     return true;
   });
+  const totalFeeTax = state.trades.reduce((a, t) => a + (t.fee || 0) + (t.tax || 0), 0);
+  const netRealized = state.trades.filter((t) => t.side === 'SELL').reduce((a, t) => a + (t.realizedPnL || 0), 0);
+  document.getElementById('trade-summary-strip').textContent =
+    `${state.trades.length} lệnh · Lãi chốt: ${netRealized >= 0 ? '+' : ''}${formatVND(netRealized)} · Lãi TM: ${formatVND(state.totalCashYield || 0)} · Phí/thuế: ${formatVND(totalFeeTax)}`;
 
-  const totalFeeTax = state.trades.reduce((a, t) => a + t.fee + t.tax, 0);
-  const totalRealized = state.trades.reduce((a, t) => a + (t.realizedPnL || 0), 0);
-  const buyCnt = state.trades.filter((t) => t.side === 'BUY').length;
-  const sellCnt = state.trades.filter((t) => t.side === 'SELL').length;
+  document.getElementById('tbody-trades').innerHTML = list.length
+    ? list.slice(0, 250).map((t) => `
+      <tr>
+        <td class="muted tabular-nums">#${t.seqId}</td>
+        <td class="tabular-nums">${t.dateStr}</td>
+        <td><strong>${t.sym}</strong></td>
+        <td><span class="badge ${t.side === 'BUY' ? 'badge-up' : 'badge-down'}">${t.side === 'BUY' ? 'MUA' : 'BÁN'}</span></td>
+        <td><span class="badge muted">${t.source}</span></td>
+        <td class="text-right tabular-nums">${t.qty.toLocaleString('vi-VN')}</td>
+        <td class="text-right tabular-nums">${formatPrice(t.price)}</td>
+        <td class="text-right tabular-nums">${formatShortVND(t.gross)}</td>
+        <td class="text-right tabular-nums muted">${formatVND((t.fee || 0) + (t.tax || 0))}</td>
+        <td class="text-right tabular-nums">${t.side === 'SELL' && t.realizedPnL !== null ? `<span class="${t.realizedPnL >= 0 ? 'vn-up' : 'vn-down'}"><strong>${t.realizedPnL >= 0 ? '+' : ''}${formatShortVND(t.realizedPnL)}</strong> (${t.realizedPct >= 0 ? '+' : ''}${Number(t.realizedPct).toFixed(1)}%)</span>` : '<span class="muted">--</span>'}</td>
+        <td style="font-size:11px;">${t.reason}</td>
+      </tr>
+    `).join('')
+    : '<tr><td colspan="11" class="muted" style="text-align:center;padding:18px;">Chưa có lệnh khớp nào.</td></tr>';
 
-  document.getElementById('trade-summary-strip').innerHTML = `
-    <span>Tổng lệnh: <strong>${state.trades.length}</strong> (${buyCnt} Mua · ${sellCnt} Bán)</span>
-    <span>Lãi/Lỗ CP đã chốt: <strong class="${totalRealized >= 0 ? 'vn-up' : 'vn-down'}">${totalRealized >= 0 ? '+' : ''}${formatVND(totalRealized)}</strong></span>
-    <span>Lãi tiền mặt nhàn rỗi (${state.config.cashYieldPct}%/năm): <strong class="vn-up">+${formatVND(state.totalCashYield || 0)}</strong></span>
-    <span>Tổng Phí &amp; Thuế: <strong>${formatVND(totalFeeTax)}</strong></span>
-  `;
+  destroyChart('dailyPnl');
+  charts.dailyPnl = renderDailyPnlChart(document.getElementById('chart-daily-pnl'), state.dailyLog);
 
-  const tbody = document.getElementById('tbody-trades');
-  if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px;">Chưa có lệnh giao dịch nào phù hợp bộ lọc.</td></tr>';
-    return;
-  }
-
-  tbody.innerHTML = filtered.map((t) => `
+  document.getElementById('tbody-daily').innerHTML = [...state.dailyLog].reverse().slice(0, 250).map((d) => `
     <tr>
-      <td class="muted">${t.seqId}</td>
-      <td style="white-space:nowrap;">${t.dateStr} <span class="muted">(N${t.day})</span></td>
-      <td><strong style="color:var(--chart-1);cursor:pointer;" data-trade-sym="${t.sym}">${t.sym}</strong></td>
-      <td style="white-space:nowrap;">
-        <span class="badge ${t.side === 'BUY' ? 'badge-up' : 'badge-down'}">${t.side === 'BUY' ? 'MUA' : 'BÁN'}</span>
-        <span class="muted" style="margin-left:4px;">${t.source}</span>
-      </td>
-      <td class="text-right">${t.qty.toLocaleString('vi-VN')}</td>
-      <td class="text-right"><strong>${formatPrice(t.price)}</strong></td>
-      <td class="text-right">${formatVND(t.gross)}</td>
-      <td class="text-right muted">${formatVND(t.fee + t.tax)}</td>
-      <td class="text-right ${t.realizedPnL === null ? 'muted' : t.realizedPnL >= 0 ? 'vn-up' : 'vn-down'}" style="white-space:nowrap;">
-        <strong>${t.realizedPnL === null ? '--' : `${t.realizedPnL >= 0 ? '+' : ''}${formatVND(t.realizedPnL)} (${t.realizedPct >= 0 ? '+' : ''}${t.realizedPct.toFixed(1)}%)`}</strong>
-      </td>
-      <td class="muted" style="max-width:340px;">${t.reason}</td>
-    </tr>
-  `).join('');
-
-  document.querySelectorAll('[data-trade-sym]').forEach((el) => {
-    el.addEventListener('click', () => {
-      selectedSym = el.dataset.tradeSym;
-      switchTab('market');
-      renderMarketTable();
-      renderStockChart();
-      renderManualTicket();
-    });
-  });
-}
-
-function renderDailyJournal() {
-  const tbody = document.getElementById('tbody-daily');
-  const rows = [...state.dailyLog].reverse();
-  tbody.innerHTML = rows.map((r) => `
-    <tr>
-      <td style="white-space:nowrap;"><strong>Ngày ${r.day}</strong> <span class="muted">· ${r.dateStr}</span></td>
-      <td class="text-right" style="white-space:nowrap;">
-        ${r.vnIndex.toFixed(1)} <span class="${r.vnChgPct >= 0 ? 'vn-up' : 'vn-down'}">(${r.vnChgPct >= 0 ? '+' : ''}${r.vnChgPct.toFixed(2)}%)</span>
-      </td>
-      <td class="text-right">${formatShortVND(r.cash)}</td>
-      <td class="text-right">${formatShortVND(r.stockValue)}</td>
-      <td class="text-right">${r.exposurePct.toFixed(1)}%</td>
-      <td class="text-right"><strong>${formatVND(r.nav)}</strong></td>
-      <td class="text-right ${r.dailyPnL > 0 ? 'vn-up' : r.dailyPnL < 0 ? 'vn-down' : 'muted'}">
-        <strong>${r.dailyPnL >= 0 ? '+' : ''}${formatVND(r.dailyPnL)}</strong>
-      </td>
-      <td class="text-right ${r.dailyPct > 0 ? 'vn-up' : r.dailyPct < 0 ? 'vn-down' : 'muted'}">
-        <strong>${r.dailyPct >= 0 ? '+' : ''}${r.dailyPct.toFixed(2)}%</strong>
-      </td>
-      <td class="text-right ${r.cumPnL > 0 ? 'vn-up' : r.cumPnL < 0 ? 'vn-down' : 'muted'}">
-        <strong>${r.cumPnL >= 0 ? '+' : ''}${formatShortVND(r.cumPnL)} (${r.cumPct >= 0 ? '+' : ''}${r.cumPct.toFixed(2)}%)</strong>
-      </td>
-      <td class="text-right ${r.drawdownPct < -5 ? 'vn-down' : 'muted'}">${r.drawdownPct.toFixed(2)}%</td>
-      <td class="text-right">${r.tradesCount}</td>
+      <td class="tabular-nums muted">#${d.day}</td>
+      <td class="tabular-nums">${d.dateStr}</td>
+      <td class="text-right tabular-nums">${d.vnIndex.toFixed(2)}</td>
+      <td class="text-right tabular-nums"><strong>${formatShortVND(d.nav)}</strong></td>
+      <td class="text-right tabular-nums ${d.dailyPnL >= 0 ? 'vn-up' : 'vn-down'}">${d.dailyPnL >= 0 ? '+' : ''}${formatShortVND(d.dailyPnL)}</td>
+      <td class="text-right tabular-nums ${d.cumPct >= 0 ? 'vn-up' : 'vn-down'}"><strong>${d.cumPct >= 0 ? '+' : ''}${d.cumPct.toFixed(2)}%</strong></td>
+      <td class="text-right tabular-nums vn-down">${d.drawdownPct.toFixed(2)}%</td>
+      <td class="text-right tabular-nums">${d.exposurePct.toFixed(1)}%</td>
+      <td class="text-right tabular-nums">${d.tradesCount}</td>
     </tr>
   `).join('');
 }
 
-// =========================================================================
-// INTERACTIVE CANVAS CHARTS
-// =========================================================================
-function prepCanvas(canvas) {
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return null;
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(rect.width * dpr);
-  canvas.height = Math.round(rect.height * dpr);
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w: rect.width, h: rect.height };
+function renderActiveTab() {
+  renderHeaderAndKpis();
+  if (activeTab === 'overview') renderOverview();
+  else if (activeTab === 'tearsheet') renderTearSheet();
+  else if (activeTab === 'lab') {
+    if (lastCompareRuns) renderLabComparison();
+    if (lastFactorLab) renderLabFactors();
+  } else if (activeTab === 'heatmap') renderHeatmapAndRisk();
+  else if (activeTab === 'market') renderMarket();
+  else if (activeTab === 'portfolio') renderPortfolio();
+  else if (activeTab === 'trades') renderTradesAndDaily();
 }
 
-function drawEquityChart() {
-  const canvas = document.getElementById('canvas-equity');
-  const setup = prepCanvas(canvas);
-  if (!setup) return;
-  const { ctx, w, h } = setup;
-  const C = getThemeColors();
-  ctx.clearRect(0, 0, w, h);
-
-  const logs = state.dailyLog;
-  if (logs.length === 0) return;
-
-  const pad = { l: 66, r: 16, t: 16, b: 28 };
-  const cw = w - pad.l - pad.r;
-  const ch = h - pad.t - pad.b;
-
-  const initCap = state.config.initialCapital;
-  const vn0 = logs[0].vnIndex;
-  const navPts = logs.map((d) => d.nav);
-  const vnPts = logs.map((d) => initCap * (d.vnIndex / vn0));
-
-  let minV = Math.min(...navPts, ...vnPts, initCap * 0.985);
-  let maxV = Math.max(...navPts, ...vnPts, initCap * 1.015);
-  const span = (maxV - minV) || initCap * 0.02;
-  minV -= span * 0.08;
-  maxV += span * 0.08;
-
-  const xOf = (i) => (logs.length === 1 ? pad.l + cw / 2 : pad.l + (i / (logs.length - 1)) * cw);
-  const yOf = (v) => pad.t + (1 - (v - minV) / (maxV - minV)) * ch;
-
-  ctx.font = '12px sans-serif';
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'middle';
-  for (let i = 0; i <= 4; i++) {
-    const v = minV + (i / 4) * (maxV - minV);
-    const y = yOf(v);
-    ctx.strokeStyle = C.border;
-    ctx.globalAlpha = 0.5;
-    ctx.beginPath();
-    ctx.moveTo(pad.l, y);
-    ctx.lineTo(w - pad.r, y);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = C.muted;
-    ctx.fillText(formatShortVND(v), pad.l - 8, y);
-  }
-
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillStyle = C.muted;
-  const xSteps = Math.min(logs.length, 5);
-  for (let k = 0; k < xSteps; k++) {
-    const idx = xSteps === 1 ? 0 : Math.round((k / (xSteps - 1)) * (logs.length - 1));
-    ctx.fillText(logs[idx].dateStr.slice(0, 5), xOf(idx), h - 20);
-  }
-
-  ctx.strokeStyle = C.muted;
-  ctx.lineWidth = 1.6;
-  ctx.setLineDash([5, 3]);
-  ctx.beginPath();
-  vnPts.forEach((v, i) => (i === 0 ? ctx.moveTo(xOf(i), yOf(v)) : ctx.lineTo(xOf(i), yOf(v))));
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  if (logs.length > 1) {
-    const grad = ctx.createLinearGradient(0, pad.t, 0, pad.t + ch);
-    grad.addColorStop(0, C.c1 + '38');
-    grad.addColorStop(1, C.c1 + '00');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    navPts.forEach((v, i) => (i === 0 ? ctx.moveTo(xOf(i), yOf(v)) : ctx.lineTo(xOf(i), yOf(v))));
-    ctx.lineTo(xOf(logs.length - 1), pad.t + ch);
-    ctx.lineTo(xOf(0), pad.t + ch);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  ctx.strokeStyle = C.c1;
-  ctx.lineWidth = 2.4;
-  ctx.beginPath();
-  navPts.forEach((v, i) => (i === 0 ? ctx.moveTo(xOf(i), yOf(v)) : ctx.lineTo(xOf(i), yOf(v))));
-  ctx.stroke();
-
-  if (logs.length === 1) {
-    ctx.fillStyle = C.c1;
-    ctx.beginPath();
-    ctx.arc(xOf(0), yOf(navPts[0]), 4, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  if (equityHoverIdx >= 0 && equityHoverIdx < logs.length) {
-    const x = xOf(equityHoverIdx);
-    const y = yOf(navPts[equityHoverIdx]);
-    ctx.strokeStyle = C.border;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(x, pad.t);
-    ctx.lineTo(x, pad.t + ch);
-    ctx.stroke();
-    ctx.fillStyle = C.c1;
-    ctx.beginPath();
-    ctx.arc(x, y, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-  }
+function switchTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('.tab-btn').forEach((b) => b.setAttribute('data-active', b.dataset.tab === tab ? 'true' : 'false'));
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('hidden', p.id !== `panel-${tab}`));
+  renderActiveTab();
+  if (tab === 'lab' && !lastCompareRuns) runLabComparison();
+  if (tab === 'lab' && !lastFactorLab) runLabFactors();
 }
 
-function renderStockChart() {
-  const st = state.stocks[selectedSym];
-  const L = st.ind.latest;
-  const cCls = getVnColorClass(L.price, L.ref, L.ceil, L.floor);
-
-  document.getElementById('chart-title').textContent = `${selectedSym} · ${st.meta.name} (${st.meta.sector})`;
-  const pEl = document.getElementById('chart-price');
-  pEl.textContent = formatVND(L.price);
-  pEl.className = `tabular-nums ${cCls}`;
-  const chgEl = document.getElementById('chart-chg');
-  chgEl.textContent = `${L.chgPct >= 0 ? '+' : ''}${L.chgPct.toFixed(2)}%`;
-  chgEl.className = `tabular-nums ${cCls}`;
-
-  const scEl = document.getElementById('chart-score-badge');
-  scEl.textContent = `Quant: ${st.score}/100 · ${st.signal}`;
-  scEl.className = `badge ${st.score >= 74 ? 'vn-up' : st.score <= 35 ? 'vn-down' : ''}`;
-
-  document.getElementById('chart-ref-band').innerHTML = `TC: <span class="vn-ref">${formatPrice(L.ref)}</span> · Trần: <span class="vn-ceil">${formatPrice(L.ceil)}</span> · Sàn: <span class="vn-floor">${formatPrice(L.floor)}</span>`;
-  document.getElementById('ind-ma20').textContent = `MA20: ${formatPrice(L.ma20)}`;
-  document.getElementById('ind-ma50').textContent = `MA50: ${formatPrice(L.ma50)}`;
-  document.getElementById('ind-rsi').textContent = `RSI(14): ${L.rsi.toFixed(1)}`;
-  document.getElementById('ind-macd').textContent = `MACD Hist: ${L.macdHist >= 0 ? '+' : ''}${L.macdHist.toFixed(0)}`;
-  document.getElementById('ind-vol').textContent = `Vol/TB20: ${L.volRatio.toFixed(2)}x`;
-  document.getElementById('ind-atr').textContent = `ATR(14): ${formatPrice(L.atr)}`;
-
-  drawStockCanvas();
-}
-
-function drawStockCanvas() {
-  const canvas = document.getElementById('canvas-stock');
-  const setup = prepCanvas(canvas);
-  if (!setup) return;
-  const { ctx, w, h } = setup;
-  const C = getThemeColors();
-  ctx.clearRect(0, 0, w, h);
-
-  const st = state.stocks[selectedSym];
-  const viewCount = Math.min(65, st.bars.length, st.ind.ma20.length);
-  const bars = st.bars.slice(-viewCount);
-  const ma20 = st.ind.ma20.slice(-viewCount);
-  const ma50 = st.ind.ma50.slice(-viewCount);
-  const bbU = st.ind.bb.upper.slice(-viewCount);
-  const bbL = st.ind.bb.lower.slice(-viewCount);
-  const rsi = st.ind.rsi14.slice(-viewCount);
-
-  const pad = { l: 58, r: 12, t: 12, b: 22 };
-  const cw = w - pad.l - pad.r;
-  const priceH = (h - pad.t - pad.b) * 0.64;
-  const volTop = pad.t + priceH + 8;
-  const volH = (h - pad.t - pad.b) * 0.14;
-  const rsiTop = volTop + volH + 10;
-  const rsiH = Math.max(36, h - pad.b - rsiTop);
-
-  let minP = Infinity;
-  let maxP = -Infinity;
-  let maxVol = 1;
-  for (let i = 0; i < bars.length; i++) {
-    minP = Math.min(minP, bars[i].low, bbL[i] || bars[i].low);
-    maxP = Math.max(maxP, bars[i].high, bbU[i] || bars[i].high);
-    if (bars[i].volume > maxVol) maxVol = bars[i].volume;
-  }
-  const pSpan = (maxP - minP) || 1000;
-  minP -= pSpan * 0.05;
-  maxP += pSpan * 0.05;
-
-  const stepX = cw / viewCount;
-  const xOf = (i) => pad.l + (i + 0.5) * stepX;
-  const yPrice = (p) => pad.t + (1 - (p - minP) / (maxP - minP)) * priceH;
-
-  ctx.font = '12px sans-serif';
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'middle';
-  for (let k = 0; k <= 3; k++) {
-    const v = minP + (k / 3) * (maxP - minP);
-    const y = yPrice(v);
-    ctx.strokeStyle = C.border;
-    ctx.globalAlpha = 0.4;
-    ctx.beginPath();
-    ctx.moveTo(pad.l, y);
-    ctx.lineTo(w - pad.r, y);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = C.muted;
-    ctx.fillText(formatPrice(v), pad.l - 6, y);
-  }
-
-  ctx.fillStyle = C.c2 + '16';
-  ctx.beginPath();
-  let started = false;
-  for (let i = 0; i < viewCount; i++) {
-    if (bbU[i] === null) continue;
-    if (!started) { ctx.moveTo(xOf(i), yPrice(bbU[i])); started = true; }
-    else ctx.lineTo(xOf(i), yPrice(bbU[i]));
-  }
-  for (let i = viewCount - 1; i >= 0; i--) {
-    if (bbL[i] === null) continue;
-    ctx.lineTo(xOf(i), yPrice(bbL[i]));
-  }
-  ctx.closePath();
-  ctx.fill();
-
-  const candleW = Math.max(2, stepX * 0.62);
-  for (let i = 0; i < viewCount; i++) {
-    const b = bars[i];
-    const x = xOf(i);
-    const col = b.close >= b.open ? C.up : C.down;
-
-    ctx.strokeStyle = col;
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.moveTo(x, yPrice(b.high));
-    ctx.lineTo(x, yPrice(b.low));
-    ctx.stroke();
-
-    const yO = yPrice(b.open);
-    const yC = yPrice(b.close);
-    ctx.fillStyle = col;
-    ctx.fillRect(x - candleW / 2, Math.min(yO, yC), candleW, Math.max(1.5, Math.abs(yC - yO)));
-
-    const vh = (b.volume / maxVol) * volH;
-    ctx.globalAlpha = 0.55;
-    ctx.fillRect(x - candleW / 2, volTop + volH - vh, candleW, vh);
-    ctx.globalAlpha = 1;
-  }
-
-  const drawLine = (arr, color, lw) => {
-    ctx.strokeStyle = color;
-    ctx.lineWidth = lw;
-    ctx.beginPath();
-    let on = false;
-    for (let i = 0; i < viewCount; i++) {
-      if (arr[i] === null) continue;
-      const x = xOf(i);
-      const y = yPrice(arr[i]);
-      if (!on) { ctx.moveTo(x, y); on = true; } else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-  };
-  drawLine(ma20, C.c1, 1.6);
-  drawLine(ma50, C.c3, 1.6);
-
-  const dateToIdx = {};
-  bars.forEach((b, i) => { dateToIdx[b.dateStr] = i; });
-  for (const t of state.trades) {
-    if (t.sym !== selectedSym) continue;
-    const idx = dateToIdx[t.dateStr];
-    if (idx === undefined) continue;
-    const x = xOf(idx);
-    const b = bars[idx];
-    ctx.font = 'bold 12px sans-serif';
-    ctx.textAlign = 'center';
-    if (t.side === 'BUY') {
-      ctx.fillStyle = C.up;
-      ctx.fillText('▲', x, Math.min(pad.t + priceH - 4, yPrice(b.low) + 12));
-    } else {
-      ctx.fillStyle = C.down;
-      ctx.fillText('▼', x, Math.max(pad.t + 10, yPrice(b.high) - 10));
-    }
-  }
-
-  const yRsi = (v) => rsiTop + (1 - v / 100) * rsiH;
-  ctx.strokeStyle = C.border;
-  ctx.globalAlpha = 0.45;
-  ctx.beginPath();
-  ctx.moveTo(pad.l, yRsi(70)); ctx.lineTo(w - pad.r, yRsi(70));
-  ctx.moveTo(pad.l, yRsi(30)); ctx.lineTo(w - pad.r, yRsi(30));
-  ctx.stroke();
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = C.muted;
-  ctx.font = '12px sans-serif';
-  ctx.textAlign = 'right';
-  ctx.fillText('RSI', pad.l - 6, rsiTop + rsiH / 2);
-
-  ctx.strokeStyle = C.c2;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  let rOn = false;
-  for (let i = 0; i < viewCount; i++) {
-    if (rsi[i] === null) continue;
-    const x = xOf(i);
-    const y = yRsi(rsi[i]);
-    if (!rOn) { ctx.moveTo(x, y); rOn = true; } else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-
-  if (stockHoverIdx >= 0 && stockHoverIdx < viewCount) {
-    const x = xOf(stockHoverIdx);
-    ctx.strokeStyle = C.border;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(x, pad.t);
-    ctx.lineTo(x, h - pad.b);
-    ctx.stroke();
-  }
-}
-
-function drawDailyPnLChart() {
-  const canvas = document.getElementById('canvas-daily-pnl');
-  const setup = prepCanvas(canvas);
-  if (!setup) return;
-  const { ctx, w, h } = setup;
-  const C = getThemeColors();
-  ctx.clearRect(0, 0, w, h);
-
-  const logs = state.dailyLog.slice(1);
-  if (logs.length === 0) {
-    ctx.fillStyle = C.muted;
-    ctx.font = '12px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Biểu đồ Lời/Lỗ qua từng ngày sẽ tự động cập nhật sau mỗi phiên giao dịch HOSE', w / 2, h / 2);
-    return;
-  }
-
-  const pad = { l: 66, r: 16, t: 14, b: 24 };
-  const cw = w - pad.l - pad.r;
-  const ch = h - pad.t - pad.b;
-
-  const maxAbs = Math.max(...logs.map((r) => Math.abs(r.dailyPnL)), 1000000);
-  const yZero = pad.t + ch / 2;
-  const scaleY = (ch / 2) * 0.88 / maxAbs;
-
-  ctx.strokeStyle = C.border;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(pad.l, yZero);
-  ctx.lineTo(w - pad.r, yZero);
-  ctx.stroke();
-
-  ctx.font = '12px sans-serif';
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = C.muted;
-  ctx.fillText('+' + formatShortVND(maxAbs), pad.l - 8, pad.t + 8);
-  ctx.fillText('0', pad.l - 8, yZero);
-  ctx.fillText('-' + formatShortVND(maxAbs), pad.l - 8, pad.t + ch - 8);
-
-  const stepX = cw / logs.length;
-  const barW = Math.max(2, Math.min(24, stepX * 0.68));
-  logs.forEach((r, i) => {
-    const x = pad.l + (i + 0.5) * stepX;
-    const bh = Math.abs(r.dailyPnL) * scaleY;
-    const y = r.dailyPnL >= 0 ? yZero - bh : yZero;
-    ctx.fillStyle = r.dailyPnL >= 0 ? C.up : C.down;
-    ctx.globalAlpha = dailyHoverIdx === i ? 1 : 0.85;
-    ctx.fillRect(x - barW / 2, y, barW, Math.max(1.5, bh));
-  });
-  ctx.globalAlpha = 1;
+function downloadCSV(filename, headers, rows) {
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const csv = '\uFEFF' + [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
 }
 
 // =========================================================================
-// ACTIONS & CONTROLS
+// SCENARIO & BACKTEST ACTIONS
 // =========================================================================
-function switchTab(tabName) {
-  activeTab = tabName;
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.setAttribute('data-active', btn.dataset.tab === tabName ? 'true' : 'false');
-  });
-  ['overview', 'market', 'portfolio', 'trades', 'daily', 'strategy'].forEach((t) => {
-    document.getElementById('panel-' + t).classList.toggle('hidden', t !== tabName);
-  });
-  requestAnimationFrame(() => {
-    if (tabName === 'overview') drawEquityChart();
-    if (tabName === 'market') drawStockCanvas();
-    if (tabName === 'daily') drawDailyPnLChart();
-  });
-}
-
 function stopAutoPlay() {
   if (playTimer) {
     clearInterval(playTimer);
     playTimer = null;
   }
   const btn = document.getElementById('btn-play');
-  if (btn) btn.textContent = '▶ Chạy Tự Động';
+  if (btn) btn.textContent = '▶ Tự động';
 }
 
-async function runBacktestSteps(n) {
-  const batchTrades = [];
-  const batchLogs = [];
-  let hitEnd = false;
+async function initScenario(scenario, autoRunAll = false) {
+  stopAutoPlay();
+  state.config.scenario = isValidScenario(scenario) ? scenario : 'live_daily';
+  document.getElementById('sel-scenario').value = state.config.scenario;
+  const days = getHistoryFetchDays(state.config.scenario);
+  const ds = await fetchRealHistory(days);
+  if (isLiveDailyMode(state.config.scenario)) {
+    initLiveDailyAccount(state, ds);
+    await fetchLiveOverlayOnce();
+  } else {
+    initRealBacktest(state, ds);
+    if (autoRunAll) {
+      let res;
+      do { res = stepOneBacktestDay(state); } while (res.ok && !res.eof);
+    }
+  }
+  renderActiveTab();
+  await persistFullReset();
+}
+
+async function stepDays(n) {
+  const newTrades = [];
+  const newLogs = [];
   for (let i = 0; i < n; i++) {
     const res = stepOneBacktestDay(state);
-    if (!res.ok) {
+    if (!res.ok || res.eof) {
       stopAutoPlay();
-      hitEnd = true;
       break;
     }
-    batchTrades.push(...res.newTrades);
-    if (res.newDailyLog) batchLogs.push(res.newDailyLog);
+    newTrades.push(...res.newTrades);
+    if (res.newDailyLog) newLogs.push(res.newDailyLog);
   }
-  renderAll();
-  if (batchLogs.length > 0) {
-    await persistIncremental(batchTrades, batchLogs);
-  }
-  if (hitEnd && batchLogs.length === 0) {
-    const vn = state.vnIndex[state.vnIndex.length - 1];
-    state.latestCommentary = `Đã chạy hết kỳ lịch sử thật HOSE đến phiên mới nhất (${vn.dateStr}). Anh có thể đổi chiến lược Bot để so sánh hoặc chuyển về chế độ ● LIVE Paper Trade Hằng Ngày!`;
-    renderOverview();
-  }
+  renderActiveTab();
+  if (newLogs.length) await persistIncremental(newTrades, newLogs);
 }
 
-function toggleAutoPlay() {
-  if (playTimer) {
-    stopAutoPlay();
-  } else {
-    const ms = parseInt(document.getElementById('sel-speed').value, 10) || 550;
-    document.getElementById('btn-play').textContent = '⏸ Tạm dừng';
-    playTimer = setInterval(() => {
-      if (!syncBusy) runBacktestSteps(1);
-    }, ms);
-  }
-}
-
-function downloadCSV(filename, headers, rows) {
-  const bom = '\uFEFF';
-  const csv = bom + [headers.join(','), ...rows.map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','))].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-function readConfigInputs() {
-  state.config.initialCapital = Math.max(10000000, parseInt(document.getElementById('cfg-capital').value, 10) || 500000000);
-  state.config.stopLossPct = Math.max(2, parseFloat(document.getElementById('cfg-sl').value) || 7);
-  state.config.takeProfitPct = Math.max(5, parseFloat(document.getElementById('cfg-tp').value) || 18);
-  state.config.trailingStopPct = Math.max(2, parseFloat(document.getElementById('cfg-trail').value) || 5.5);
-  state.config.maxStockWeightPct = Math.max(10, Math.min(50, parseFloat(document.getElementById('cfg-max-weight').value) || 22));
-  state.config.maxPositions = Math.max(1, Math.min(10, parseInt(document.getElementById('cfg-max-pos').value, 10) || 5));
-  state.config.feeRate = Math.max(0, (parseFloat(document.getElementById('cfg-fee').value) || 0.15) / 100);
-  const cy = parseFloat(document.getElementById('cfg-cash-yield').value);
-  state.config.cashYieldPct = Number.isFinite(cy) ? Math.max(0, Math.min(15, cy)) : 4.0;
-  state.config.regimeFilter = document.getElementById('cfg-regime-filter').checked;
-}
-
+// =========================================================================
+// EVENTS & BOOT
+// =========================================================================
 function bindEvents() {
+  if (localStorage.getItem('vnquant_theme') === 'light') document.documentElement.classList.add('light');
+  document.getElementById('btn-theme').addEventListener('click', () => {
+    document.documentElement.classList.toggle('light');
+    localStorage.setItem('vnquant_theme', document.documentElement.classList.contains('light') ? 'light' : 'dark');
+    renderActiveTab();
+  });
+
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
-  document.querySelectorAll('[data-goto]').forEach((btn) => {
-    btn.addEventListener('click', () => switchTab(btn.dataset.goto));
+
+  // Jump to stock chart from Overview signals or Heatmap chips
+  document.getElementById('app').addEventListener('click', (e) => {
+    const el = e.target.closest('[data-jump-sym]');
+    if (!el) return;
+    selectedSym = el.dataset.jumpSym;
+    switchTab('market');
   });
 
-  document.getElementById('btn-theme').addEventListener('click', () => {
-    document.documentElement.classList.toggle('light');
-    drawEquityChart();
-    drawStockCanvas();
-    drawDailyPnLChart();
-  });
-
-  document.getElementById('btn-google-signin').addEventListener('click', () => handleSignInAndOptionallySave(false));
-  document.getElementById('btn-save-cloud').addEventListener('click', async () => {
-    if (!auth.currentUser) {
-      await handleSignInAndOptionallySave(true);
-    } else {
-      await persistFullState();
-    }
-  });
-  document.getElementById('btn-signout').addEventListener('click', async () => {
-    stopAutoPlay();
-    await signOutUser();
-  });
-
-  // Live Paper Trade Controls
-  document.getElementById('btn-refresh-live').addEventListener('click', () => refreshLiveNow(true));
+  // Controls
+  document.getElementById('btn-refresh-live').addEventListener('click', () => fetchLiveOverlayOnce());
   document.getElementById('btn-settle-today').addEventListener('click', async () => {
-    if (!isLiveDailyMode(state.config.scenario)) return;
-    const btn = document.getElementById('btn-settle-today');
-    btn.disabled = true;
-    btn.textContent = 'Đang chạy Bot...';
-    try {
-      const freshDs = await fetchRealHistoryDataset(getHistoryFetchDays('live_daily'), true);
-      const res = runLiveDailyCatchUp(state, freshDs, true);
-      updateLiveMetaPills();
-      renderAll();
-      if (res.processedDays > 0) {
-        if (auth.currentUser) await persistIncremental(res.newTrades, res.newLogs);
-      } else {
-        const vn = state.vnIndex[state.vnIndex.length - 1];
-        state.latestCommentary = `Phiên ${vn.dateStr} đã được Bot chốt sổ xong! Sang ngày giao dịch kế tiếp, khi sàn đóng cửa (sau 14:50) hệ thống sẽ tự động chạy tiếp phiên mới.`;
-        renderOverview();
-      }
-    } catch (err) {
-      console.error(err);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = '⚡ Chốt phiên & Chạy Bot hôm nay';
-    }
+    const ds = await fetchRealHistory(getHistoryFetchDays('live_daily'));
+    const res = runLiveDailyCatchUp(state, ds, true);
+    renderActiveTab();
+    if (res.processedDays > 0) await persistIncremental(res.newTrades, res.newLogs);
   });
 
-  // Real Backtest Controls
-  document.getElementById('btn-step-1').addEventListener('click', () => runBacktestSteps(1));
-  document.getElementById('btn-step-5').addEventListener('click', () => runBacktestSteps(5));
-  document.getElementById('btn-step-20').addEventListener('click', () => runBacktestSteps(20));
+  document.getElementById('btn-step-1').addEventListener('click', () => stepDays(1));
+  document.getElementById('btn-step-5').addEventListener('click', () => stepDays(5));
+  document.getElementById('btn-step-20').addEventListener('click', () => stepDays(20));
   document.getElementById('btn-run-all').addEventListener('click', async () => {
     stopAutoPlay();
-    const remaining = state.customCsvMode
-      ? Math.max(1, (state.customCsvSeries?.dates.length || 120) - state.customCsvCursor)
-      : Math.max(1, state.realTotalDays - state.dayIndex);
-    await runBacktestSteps(remaining);
-  });
-  document.getElementById('btn-play').addEventListener('click', toggleAutoPlay);
-  document.getElementById('btn-reset').addEventListener('click', async () => {
-    await initializeForCurrentScenario();
-    if (auth.currentUser) await persistFullState();
-  });
-
-  document.getElementById('sel-speed').addEventListener('change', () => {
-    if (playTimer) { stopAutoPlay(); toggleAutoPlay(); }
-  });
-  document.getElementById('chk-auto-bot').addEventListener('change', async (e) => {
-    state.config.autoBot = e.target.checked;
-    if (auth.currentUser) await persistIncremental([], []);
-  });
-  document.getElementById('sel-strategy-quick').addEventListener('change', async (e) => {
-    state.config.strategy = e.target.value;
-    scoreAllStocks(state);
-    renderAll();
-    if (auth.currentUser) await persistIncremental([], []);
-  });
-  document.getElementById('sel-scenario').addEventListener('change', async (e) => {
-    state.config.scenario = e.target.value;
-    await initializeForCurrentScenario();
-    if (auth.currentUser) await persistFullState();
-  });
-
-  document.getElementById('filter-sector').addEventListener('change', renderMarketTable);
-  document.getElementById('filter-trade-side').addEventListener('change', renderTrades);
-  document.getElementById('filter-trade-sym').addEventListener('input', renderTrades);
-
-  document.getElementById('btn-side-buy').addEventListener('click', () => { manualSide = 'BUY'; renderManualTicket(); });
-  document.getElementById('btn-side-sell').addEventListener('click', () => { manualSide = 'SELL'; renderManualTicket(); });
-  document.getElementById('manual-qty').addEventListener('input', renderManualTicket);
-  document.querySelectorAll('.manual-pct-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const pct = parseFloat(btn.dataset.pct);
-      const price = state.stocks[selectedSym].ind.latest.price;
-      let maxQty = 0;
-      if (manualSide === 'BUY') {
-        maxQty = Math.floor((state.cash * pct) / (price * (1 + state.config.feeRate)) / 100) * 100;
-      } else {
-        const sum = getHoldingSummary(state, selectedSym);
-        maxQty = sum ? Math.floor((sum.availQty * pct) / 100) * 100 : 0;
+    const newTrades = [];
+    const newLogs = [];
+    let res;
+    do {
+      res = stepOneBacktestDay(state);
+      if (res.ok) {
+        newTrades.push(...res.newTrades);
+        if (res.newDailyLog) newLogs.push(res.newDailyLog);
       }
-      document.getElementById('manual-qty').value = Math.max(100, maxQty);
-      renderManualTicket();
+    } while (res.ok && !res.eof);
+    renderActiveTab();
+    await persistFullReset();
+  });
+
+  document.getElementById('btn-play').addEventListener('click', () => {
+    if (playTimer) { stopAutoPlay(); return; }
+    const speed = parseInt(document.getElementById('sel-speed').value, 10) || 400;
+    document.getElementById('btn-play').textContent = '⏸ Tạm dừng';
+    playTimer = setInterval(() => { stepDays(1); }, speed);
+  });
+
+  document.getElementById('chk-auto-bot').addEventListener('change', (e) => {
+    state.config.autoBot = e.target.checked;
+    persistIncremental([], []);
+  });
+  document.getElementById('sel-strategy-quick').addEventListener('change', (e) => {
+    state.config.strategy = e.target.value;
+    document.getElementById('cfg-strategy').value = e.target.value;
+    scoreAllStocks(state);
+    saveProLocalExtras(getAccountKey(), state);
+    renderActiveTab();
+    persistIncremental([], []);
+  });
+  document.getElementById('sel-scenario').addEventListener('change', (e) => initScenario(e.target.value));
+  document.getElementById('btn-reset').addEventListener('click', () => initScenario(state.config.scenario));
+
+  // Lab
+  document.getElementById('btn-run-compare').addEventListener('click', runLabComparison);
+  document.getElementById('btn-run-factors').addEventListener('click', runLabFactors);
+
+  // Market & Chart
+  document.getElementById('sel-chart-sym').addEventListener('change', (e) => { selectedSym = e.target.value; renderMarket(); });
+  document.getElementById('btn-sub-rsi').addEventListener('click', () => {
+    subChartMode = 'rsi';
+    document.getElementById('btn-sub-rsi').className = 'btn btn-primary';
+    document.getElementById('btn-sub-macd').className = 'btn';
+    renderMarket();
+  });
+  document.getElementById('btn-sub-macd').addEventListener('click', () => {
+    subChartMode = 'macd';
+    document.getElementById('btn-sub-macd').className = 'btn btn-primary';
+    document.getElementById('btn-sub-rsi').className = 'btn';
+    renderMarket();
+  });
+  document.getElementById('tbody-scanner').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-sym]');
+    if (!tr) return;
+    selectedSym = tr.dataset.sym;
+    renderMarket();
+  });
+  document.getElementById('inp-mkt-search').addEventListener('input', renderMarket);
+  document.getElementById('sel-sector-filter').addEventListener('change', renderMarket);
+
+  // Order ticket
+  const btnBuy = document.getElementById('btn-side-buy');
+  const btnSell = document.getElementById('btn-side-sell');
+  btnBuy.addEventListener('click', () => { manualSide = 'BUY'; btnBuy.className = 'btn btn-success'; btnSell.className = 'btn'; renderOrderEstimate(); });
+  btnSell.addEventListener('click', () => { manualSide = 'SELL'; btnSell.className = 'btn btn-danger'; btnBuy.className = 'btn'; renderOrderEstimate(); });
+  document.getElementById('inp-order-qty').addEventListener('input', renderOrderEstimate);
+  document.querySelectorAll('.pct-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pct = Number(btn.dataset.pct);
+      const st = state.stocks[selectedSym];
+      if (!st?.ind) return;
+      let qty = 0;
+      if (manualSide === 'BUY') {
+        qty = Math.floor((state.cash * pct) / (st.ind.latest.price * (1 + state.config.feeRate)) / 100) * 100;
+      } else {
+        const h = getHoldingSummary(state, selectedSym);
+        qty = h ? Math.floor((h.availQty * pct) / 100) * 100 : 0;
+      }
+      document.getElementById('inp-order-qty').value = qty >= 100 ? qty : 0;
+      renderOrderEstimate();
     });
   });
 
-  document.getElementById('btn-submit-manual').addEventListener('click', async () => {
-    const qty = parseInt(document.getElementById('manual-qty').value, 10) || 0;
-    const msgEl = document.getElementById('manual-msg');
+  document.getElementById('btn-submit-order').addEventListener('click', async () => {
+    const qty = parseInt(document.getElementById('inp-order-qty').value, 10) || 0;
+    const msgEl = document.getElementById('order-msg');
     const res = manualSide === 'BUY'
-      ? executeBuy(state, selectedSym, qty, 'TAY', 'Đặt lệnh mua thủ công theo giá HOSE')
-      : executeSell(state, selectedSym, qty, 'TAY', 'Đặt lệnh bán thủ công theo giá HOSE');
+      ? executeBuy(state, selectedSym, qty, 'TAY', 'Đặt lệnh mua thủ công')
+      : executeSell(state, selectedSym, qty, 'TAY', 'Đặt lệnh bán thủ công');
     msgEl.textContent = res.msg;
     msgEl.className = res.ok ? 'vn-up' : 'vn-down';
     if (res.ok) {
-      const updatedLog = updateCurrentDayLogAfterManual(state);
-      renderAll();
-      await persistIncremental([res.trade], [updatedLog]);
+      const log = updateCurrentDayLogAfterManual(state, 1);
+      renderActiveTab();
+      await persistIncremental([res.trade], [log]);
     }
   });
 
-  document.querySelectorAll('.cap-preset').forEach((btn) => {
-    btn.addEventListener('click', () => { document.getElementById('cfg-capital').value = btn.dataset.val; });
+  // Portfolio quick sell
+  document.getElementById('tbody-holdings').addEventListener('click', async (e) => {
+    const btn = e.target.closest('.btn-quick-sell');
+    if (!btn) return;
+    const sym = btn.dataset.sym;
+    const h = getHoldingSummary(state, sym);
+    if (!h || h.availQty < 100) return;
+    const res = executeSell(state, sym, h.availQty, 'TAY', 'Bán nhanh từ tab Danh mục');
+    if (res.ok) {
+      const log = updateCurrentDayLogAfterManual(state, 1);
+      renderActiveTab();
+      await persistIncremental([res.trade], [log]);
+    }
   });
 
+  // Trades filters & exports
+  document.getElementById('sel-trade-side').addEventListener('change', renderTradesAndDaily);
+  document.getElementById('inp-trade-sym').addEventListener('input', renderTradesAndDaily);
+  document.getElementById('btn-export-trades').addEventListener('click', () => {
+    downloadCSV('vnquant_trades.csv', ['STT', 'Ngay', 'MaCP', 'Lenh', 'Nguon', 'KL', 'Gia', 'GiaTri', 'Phi', 'Thue', 'LaiLo', 'Pct', 'LyDo'],
+      state.trades.map((t) => [t.seqId, t.dateStr, t.sym, t.side, t.source, t.qty, t.price, t.gross, t.fee, t.tax, t.realizedPnL ?? '', t.realizedPct ?? '', t.reason]));
+  });
+  document.getElementById('btn-export-daily').addEventListener('click', () => {
+    downloadCSV('vnquant_daily.csv', ['Phien', 'Ngay', 'VNIndex', 'NAV', 'Cash', 'StockValue', 'DailyPnL', 'DailyPct', 'CumPct', 'DrawdownPct', 'ExposurePct'],
+      state.dailyLog.map((d) => [d.day, d.dateStr, d.vnIndex, d.nav, d.cash, d.stockValue, d.dailyPnL, d.dailyPct, d.cumPct, d.drawdownPct, d.exposurePct]));
+  });
+
+  // Config
+  document.querySelectorAll('.cap-preset').forEach((btn) => {
+    btn.addEventListener('click', () => { document.getElementById('cfg-capital').value = btn.dataset.cap; });
+  });
   document.getElementById('btn-apply-cfg').addEventListener('click', async () => {
     readConfigInputs();
-    await initializeForCurrentScenario();
-    document.getElementById('cfg-status').textContent = `Đã áp dụng cấu hình mới với vốn ${formatVND(state.config.initialCapital)}!`;
-    if (auth.currentUser) await persistFullState();
+    scoreAllStocks(state);
+    saveProLocalExtras(getAccountKey(), state);
+    document.getElementById('cfg-status').textContent = 'Đã lưu cấu hình Pro v2 (giữ nguyên tài khoản).';
+    renderActiveTab();
+    await persistIncremental([], []);
   });
-
-  document.getElementById('btn-fast-backtest').addEventListener('click', async () => {
+  document.getElementById('btn-fast-2y').addEventListener('click', async () => {
     readConfigInputs();
-    state.config.autoBot = true;
-    state.config.scenario = 'real_480';
-    document.getElementById('chk-auto-bot').checked = true;
-    document.getElementById('sel-scenario').value = 'real_480';
-    await initializeForCurrentScenario();
-    for (let i = 0; i < state.realTotalDays; i++) {
-      if (!stepOneBacktestDay(state).ok) break;
-    }
-    renderAll();
-    const last = state.dailyLog[state.dailyLog.length - 1];
-    const yieldText = state.totalCashYield > 0 ? ` · Đã cộng lãi tiền nhàn rỗi +${formatVND(state.totalCashYield)}` : '';
-    document.getElementById('cfg-status').textContent = `Hoàn tất Backtest 2 Năm Thật HOSE ${state.dayIndex} phiên (${state.dailyLog[0].dateStr} → ${last.dateStr}): NAV cuối ${formatVND(last.nav)} (${last.cumPct >= 0 ? '+' : ''}${last.cumPct.toFixed(2)}%)${yieldText}.`;
-    switchTab('overview');
-    if (auth.currentUser) await persistFullState();
+    saveProLocalExtras(getAccountKey(), state);
+    await initScenario('real_480', true);
+    document.getElementById('cfg-status').textContent = 'Đã chạy xong Backtest thật 2 năm (480 phiên)! Chuyển sang tab Tear Sheet Pro để xem chi tiết.';
+    switchTab('tearsheet');
   });
 
-  document.getElementById('btn-export-trades').addEventListener('click', () => {
-    downloadCSV(
-      'vnquant_lich_su_lenh.csv',
-      ['STT', 'Phien', 'Ngay', 'MaCP', 'Lenh', 'Nguon', 'KhoiLuong', 'GiaKhop', 'GiaTri', 'Phi', 'Thue', 'LaiLoThucHien', 'LaiLoPct', 'LyDo'],
-      state.trades.map((t) => [t.seqId, t.day, t.dateStr, t.sym, t.side, t.source, t.qty, t.price, t.gross, t.fee, t.tax, t.realizedPnL ?? '', t.realizedPct !== null ? t.realizedPct.toFixed(2) : '', t.reason])
-    );
-  });
-
-  document.getElementById('btn-export-daily').addEventListener('click', () => {
-    downloadCSV(
-      'vnquant_nhat_ky_loi_lo_tung_ngay.csv',
-      ['Phien', 'Ngay', 'VNIndex', 'VNIndexChgPct', 'TienMat', 'GiaTriCP', 'TyTrongCP', 'TongNAV', 'LoiLoNgayVND', 'LoiLoNgayPct', 'LuyKeVND', 'LuyKePct', 'DrawdownPct', 'SoLenh'],
-      state.dailyLog.map((r) => [r.day, r.dateStr, r.vnIndex, r.vnChgPct.toFixed(2), r.cash, r.stockValue, r.exposurePct.toFixed(1), r.nav, r.dailyPnL, r.dailyPct.toFixed(2), r.cumPnL, r.cumPct.toFixed(2), r.drawdownPct.toFixed(2), r.tradesCount])
-    );
-  });
-
-  document.getElementById('btn-download-sample-csv').addEventListener('click', () => {
-    const rows = [];
-    for (const sym of ['FPT', 'VCB', 'HPG', 'SSI', 'MWG']) {
-      for (const b of state.stocks[sym].bars.slice(-25)) {
-        rows.push([b.dateStr, sym, b.open, b.high, b.low, b.close, b.volume]);
-      }
-    }
-    downloadCSV('vnquant_du_lieu_mau.csv', ['Date', 'Symbol', 'Open', 'High', 'Low', 'Close', 'Volume'], rows);
-  });
-
-  document.getElementById('input-csv').addEventListener('change', (e) => {
-    const file = e.target.files[0];
+  // CSV upload
+  document.getElementById('inp-csv-file').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async (ev) => {
-      const stEl = document.getElementById('csv-status');
-      try {
-        const parsed = parseUploadedCSV(ev.target.result);
-        stopAutoPlay();
-        stopLivePolling();
-        const ds = await fetchRealHistoryDataset(60);
-        initRealBacktest(state, ds);
-        state.customCsvMode = true;
-        state.customCsvSeries = parsed;
-        state.customCsvCursor = 0;
-        updateToolbarModeVisibility();
-        setSourceBadge(`Dữ liệu CSV tải lên (${parsed.dates.length} phiên)`, 'up');
-        renderAll();
-        stEl.className = 'vn-up';
-        stEl.textContent = `Đã nạp ${parsed.dates.length} phiên từ file CSV!`;
-      } catch (err) {
-        stEl.className = 'vn-down';
-        stEl.textContent = `Lỗi đọc CSV: ${err.message}`;
-      }
-    };
-    reader.readAsText(file);
+    try {
+      const text = await file.text();
+      const parsed = parseUploadedCSV(text);
+      const warmupDs = await fetchRealHistory(60);
+      initRealBacktest(state, warmupDs);
+      state.customCsvMode = true;
+      state.customCsvSeries = parsed;
+      state.customCsvCursor = 0;
+      state.realTotalDays = parsed.dates.length;
+      state.latestCommentary = `Đã nạp CSV tùy chỉnh (${parsed.dates.length} phiên). Bấm +1/+5/Chạy hết kỳ để mô phỏng.`;
+      renderActiveTab();
+    } catch (err) {
+      document.getElementById('cfg-status').textContent = 'Lỗi đọc CSV: ' + (err?.message || err);
+    }
+  });
+  document.getElementById('btn-sample-csv').addEventListener('click', () => {
+    downloadCSV('vnquant_sample.csv', ['Date', 'Symbol', 'Open', 'High', 'Low', 'Close', 'Volume'], [
+      ['2026-12-01', 'FPT', 130000, 132000, 129500, 131500, 2100000],
+      ['2026-12-01', 'VCB', 92000, 93000, 91500, 92500, 1500000]
+    ]);
   });
 
-  // Canvas tooltips
-  const eqCanvas = document.getElementById('canvas-equity');
-  const eqTip = document.getElementById('equity-tooltip');
-  eqCanvas.addEventListener('mousemove', (e) => {
-    const logs = state.dailyLog;
-    if (logs.length < 2) return;
-    const rect = eqCanvas.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 66) / (rect.width - 82)));
-    equityHoverIdx = Math.round(ratio * (logs.length - 1));
-    const r = logs[equityHoverIdx];
-    eqTip.classList.remove('hidden');
-    eqTip.innerHTML = `<strong>Ngày ${r.day} (${r.dateStr})</strong><br/>NAV: <strong>${formatVND(r.nav)}</strong> (${r.cumPct >= 0 ? '+' : ''}${r.cumPct.toFixed(2)}%)<br/>Ngày: <span class="${r.dailyPnL >= 0 ? 'vn-up' : 'vn-down'}">${r.dailyPnL >= 0 ? '+' : ''}${formatVND(r.dailyPnL)}</span> · VN-Index: ${r.vnIndex.toFixed(1)}`;
-    drawEquityChart();
-  });
-  eqCanvas.addEventListener('mouseleave', () => {
-    equityHoverIdx = -1; eqTip.classList.add('hidden'); drawEquityChart();
-  });
-
-  const stCanvas = document.getElementById('canvas-stock');
-  const stTip = document.getElementById('stock-tooltip');
-  stCanvas.addEventListener('mousemove', (e) => {
-    const st = state.stocks[selectedSym];
-    if (!st || !st.bars.length || !st.ind) return;
-    const viewCount = Math.min(65, st.bars.length, st.ind.ma20.length);
-    if (viewCount < 1) return;
-    const bars = st.bars.slice(-viewCount);
-    const rsiArr = st.ind.rsi14.slice(-viewCount);
-    const rect = stCanvas.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 58) / (rect.width - 70)));
-    stockHoverIdx = Math.min(viewCount - 1, Math.floor(ratio * viewCount));
-    const b = bars[stockHoverIdx];
-    const rsiVal = rsiArr[stockHoverIdx];
-    stTip.classList.remove('hidden');
-    stTip.innerHTML = `<strong>${selectedSym} · ${b.dateStr}</strong><br/>O: ${formatPrice(b.open)} · H: ${formatPrice(b.high)} · L: ${formatPrice(b.low)} · C: <strong>${formatPrice(b.close)}</strong><br/>KL: ${(b.volume / 1000).toLocaleString('vi-VN', { maximumFractionDigits: 0 })}k · RSI: ${rsiVal ? rsiVal.toFixed(1) : '--'}`;
-    drawStockCanvas();
-  });
-  stCanvas.addEventListener('mouseleave', () => {
-    stockHoverIdx = -1; stTip.classList.add('hidden'); drawStockCanvas();
-  });
-
-  const dpCanvas = document.getElementById('canvas-daily-pnl');
-  const dpTip = document.getElementById('daily-tooltip');
-  dpCanvas.addEventListener('mousemove', (e) => {
-    const logs = state.dailyLog.slice(1);
-    if (logs.length === 0) return;
-    const rect = dpCanvas.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - 66) / (rect.width - 82)));
-    dailyHoverIdx = Math.min(logs.length - 1, Math.floor(ratio * logs.length));
-    const r = logs[dailyHoverIdx];
-    dpTip.classList.remove('hidden');
-    dpTip.innerHTML = `<strong>Ngày ${r.day} (${r.dateStr})</strong>: <strong class="${r.dailyPnL >= 0 ? 'vn-up' : 'vn-down'}">${r.dailyPnL >= 0 ? '+' : ''}${formatVND(r.dailyPnL)} (${r.dailyPct >= 0 ? '+' : ''}${r.dailyPct.toFixed(2)}%)</strong>`;
-    drawDailyPnLChart();
-  });
-  dpCanvas.addEventListener('mouseleave', () => {
-    dailyHoverIdx = -1; dpTip.classList.add('hidden'); drawDailyPnLChart();
-  });
-
-  window.addEventListener('resize', () => {
-    drawEquityChart();
-    drawStockCanvas();
-    drawDailyPnLChart();
+  // Auth
+  const handleSignIn = async () => {
+    const res = await signInWithGoogle();
+    if (res?.fallbackUrl) {
+      document.getElementById('auth-fallback-link').href = res.fallbackUrl;
+      document.getElementById('auth-fallback-banner').classList.remove('hidden');
+    }
+  };
+  document.getElementById('btn-google-signin').addEventListener('click', handleSignIn);
+  document.getElementById('btn-signout').addEventListener('click', () => signOutUser());
+  document.getElementById('btn-save-cloud').addEventListener('click', async () => {
+    if (!auth.currentUser) { await handleSignIn(); return; }
+    await persistIncremental([], []);
   });
 }
 
-// =========================================================================
-// BOOTSTRAP
-// =========================================================================
-bindEvents();
-const initialReadyPromise = initializeForCurrentScenario();
+async function boot() {
+  bindEvents();
+  loadProLocalExtras('guest', state);
+  syncConfigInputs();
 
-subscribeAuth(async (user) => {
-  await initialReadyPromise;
-  currentUser = user;
-  updateAuthUI(user);
-  if (!user) return;
-
-  setSyncStatus('Đang tải tài khoản...', 'muted');
   try {
-    const saved = await loadUserAccount(user.uid);
-    if (saved.portfolio && isValidScenario(saved.portfolio.scenario)) {
-      const scen = saved.portfolio.scenario;
-      const ds = await fetchRealHistoryDataset(getHistoryFetchDays(scen), isLiveDailyMode(scen));
-      restoreFromCloudData(state, saved.portfolio, saved.trades, saved.dailyLogs, ds);
-      syncConfigInputsFromState();
-
-      if (isLiveDailyMode(scen)) {
-        // Automatically catch up any new closed HOSE trading days since last login!
-        const caught = runLiveDailyCatchUp(state, ds, false);
-        updateLiveMetaPills();
-        setSourceBadge(
-          ds.liveMeta?.clock?.isTradingLive
-            ? `● LIVE HOSE (${ds.liveMeta?.latestTime || ''})`
-            : `● LIVE HOSE · Phiên ${ds.endDate}`,
-          'up'
-        );
-        startLivePolling();
-        renderAll();
-        if (caught.processedDays > 0) {
-          await persistIncremental(caught.newTrades, caught.newLogs);
-          setSyncStatus(`Tự động cập nhật +${caught.processedDays} phiên thật`, 'up');
-        } else {
-          setSyncStatus(`Đã tải tài khoản · ${ds.endDate}`, 'up');
-        }
-      } else {
-        setSourceBadge(`Backtest Thật HOSE · ${ds.startDate} → ${ds.endDate}`, 'up');
-        renderAll();
-        setSyncStatus(`Đã tải tài khoản · Ngày ${state.dayIndex}`, 'up');
-      }
+    const ds = await fetchRealHistory(getHistoryFetchDays(state.config.scenario));
+    if (isLiveDailyMode(state.config.scenario)) {
+      initLiveDailyAccount(state, ds);
+      renderActiveTab();
+      fetchLiveOverlayOnce();
     } else {
-      // Automatically upgrade any legacy offline portfolio (or brand new account) to LIVE Paper Trade Daily!
-      state.config.scenario = 'live_daily';
-      if (saved.portfolio?.initialCapital) {
-        state.config.initialCapital = Number(saved.portfolio.initialCapital);
-      }
-      await initializeForCurrentScenario();
-      syncConfigInputsFromState();
-      await persistFullState();
+      initRealBacktest(state, ds);
+      renderActiveTab();
     }
   } catch (err) {
-    console.error(err);
-    setSyncStatus('Không thể tải dữ liệu tài khoản', 'down');
+    document.getElementById('ov-commentary').textContent = 'Không thể kết nối API dữ liệu thật HOSE: ' + (err?.message || err);
   }
-});
+
+  subscribeAuth(async (user) => {
+    const btnIn = document.getElementById('btn-google-signin');
+    const chip = document.getElementById('user-chip');
+    if (user) {
+      btnIn.classList.add('hidden');
+      chip.classList.remove('hidden');
+      document.getElementById('user-name').textContent = user.displayName || user.email || 'Trader';
+      const av = document.getElementById('user-avatar');
+      if (user.photoURL) { av.src = user.photoURL; av.classList.remove('hidden'); }
+      setSyncStatus('Đang tải dữ liệu Cloud...', 'muted');
+      try {
+        const cloud = await loadUserAccount(user.uid);
+        if (cloud.portfolio) {
+          const scen = isValidScenario(cloud.portfolio.scenario) ? cloud.portfolio.scenario : 'live_daily';
+          const ds = await fetchRealHistory(getHistoryFetchDays(scen));
+          restoreFromCloudData(state, cloud.portfolio, cloud.trades, cloud.dailyLogs, ds);
+          loadProLocalExtras(user.uid, state);
+          scoreAllStocks(state);
+          syncConfigInputs();
+          setSyncStatus('Đã đồng bộ Cloud', 'up');
+        } else {
+          await persistFullReset();
+        }
+        renderActiveTab();
+      } catch (err) {
+        console.error('Load cloud error:', err);
+        setSyncStatus('Lỗi tải Cloud', 'down');
+      }
+    } else {
+      btnIn.classList.remove('hidden');
+      chip.classList.add('hidden');
+      setSyncStatus('Chế độ dùng thử', 'muted');
+    }
+  });
+}
+
+boot();

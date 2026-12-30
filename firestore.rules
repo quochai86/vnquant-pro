@@ -1,0 +1,370 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// 1. Collection portfolios (ID: {portfolioId} == owner Firebase Auth UID)
+//    - ownerId: string (required, immutable, == request.auth.uid, size <= 128)
+//    - name: string (required, 1..80)
+//    - initialCapital: number (required, 10000000..100000000000)
+//    - cash, stockValue, nav, peakNav: number (required, >= 0)
+//    - dayIndex, seed, maxPositions, tradeIdCounter: int (required, bounded)
+//    - currentDateStr: string (required, 6..20)
+//    - lastProcessedIso: string (optional, size <= 20)
+//    - strategy: string (required, enum: multifactor|breakout|meanrev|sector)
+//    - scenario: string (required, enum: live_daily|real_60|real_120|real_180|real_240|real_480)
+//    - autoBot, regimeFilter: bool (required)
+//    - stopLossPct, takeProfitPct, trailingStopPct, maxStockWeightPct, feeRate: number (required, bounded)
+//    - cashYieldPct: number (optional, 0..15)
+//    - totalCashYield: number (optional, 0..100000000000)
+//    - holdingsJson: string (required, size <= 50000)
+//    - latestCommentary: string (optional, size <= 2000)
+//    - updatedAt: string (required, 10..40)
+// 2. Collection trades (ID: {uid}_t_{seqId}, strictly bound to caller UID + seqId)
+//    - ownerId, portfolioId: string (required, immutable, == request.auth.uid, size <= 128)
+//    - seqId, day, qty: int (required; seqId immutable >= 1; qty >= 100 and multiple of 100)
+//    - dateStr: string (required, 6..20)
+//    - sym: string (required, matches ^[A-Z0-9]{2,10}$)
+//    - side: string (required, enum: BUY|SELL)
+//    - source: string (required, enum: BOT|TAY)
+//    - price, gross, fee, tax: number (required, price > 0, others >= 0)
+//    - realizedPnL, realizedPct: number (optional)
+//    - reason: string (required, size <= 300)
+//    - createdAt: string (required, immutable, 10..40)
+// 3. Collection dailyLogs (ID: {uid}_d_{day}, strictly bound to caller UID + day)
+//    - ownerId, portfolioId: string (required, immutable, == request.auth.uid, size <= 128)
+//    - day, tradesCount: int (required; day immutable 0..10000; tradesCount 0..1000)
+//    - dateStr: string (required, 6..20)
+//    - vnIndex, vnChgPct, cash, stockValue, nav, dailyPnL, dailyPct, cumPnL, cumPct, drawdownPct, exposurePct: number (required, bounded)
+//    - createdAt: string (required, immutable, 10..40)
+//
+// Access Matrix:
+// - portfolios/{portfolioId}:
+//   get: owner only (portfolioId == auth.uid, existing ownerId == auth.uid)
+//   list: owner only (resource.data.ownerId == auth.uid)
+//   create: owner only (portfolioId == auth.uid, ownerId == auth.uid, isValidPortfolio)
+//   update: owner only (portfolioId == auth.uid, ownerId immutable, isValidPortfolio)
+//   delete: owner only (portfolioId == auth.uid, resource.data.ownerId == auth.uid)
+// - trades/{tradeId}:
+//   get, list: owner only (resource.data.ownerId == auth.uid)
+//   create: owner only (ownerId == auth.uid, portfolioId == auth.uid, tradeId == uid + '_t_' + string(seqId), isValidTrade)
+//   update: owner only (ownerId == auth.uid, tradeId == uid + '_t_' + string(seqId), immutable fields locked, isValidTrade)
+//   delete: owner only (resource.data.ownerId == auth.uid)
+// - dailyLogs/{logId}:
+//   get, list: owner only (resource.data.ownerId == auth.uid)
+//   create: owner only (ownerId == auth.uid, portfolioId == auth.uid, logId == uid + '_d_' + string(day), isValidDailyLog)
+//   update: owner only (ownerId == auth.uid, logId == uid + '_d_' + string(day), immutable fields locked, isValidDailyLog)
+//   delete: owner only (resource.data.ownerId == auth.uid)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidPortfolio(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'initialCapital', 'cash', 'stockValue', 'nav',
+          'dayIndex', 'currentDateStr', 'seed', 'strategy', 'scenario',
+          'autoBot', 'stopLossPct', 'takeProfitPct', 'trailingStopPct',
+          'maxStockWeightPct', 'maxPositions', 'feeRate', 'regimeFilter',
+          'peakNav', 'tradeIdCounter', 'holdingsJson', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'initialCapital', 'cash', 'stockValue', 'nav',
+          'dayIndex', 'currentDateStr', 'lastProcessedIso', 'seed', 'strategy', 'scenario',
+          'autoBot', 'stopLossPct', 'takeProfitPct', 'trailingStopPct',
+          'maxStockWeightPct', 'maxPositions', 'feeRate', 'cashYieldPct', 'totalCashYield',
+          'regimeFilter', 'peakNav', 'tradeIdCounter', 'holdingsJson', 'latestCommentary', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.initialCapital is number && data.initialCapital >= 10000000 && data.initialCapital <= 100000000000
+        && data.cash is number && data.cash >= 0 && data.cash <= 1000000000000
+        && data.stockValue is number && data.stockValue >= 0 && data.stockValue <= 1000000000000
+        && data.nav is number && data.nav >= 0 && data.nav <= 1000000000000
+        && data.dayIndex is int && data.dayIndex >= 0 && data.dayIndex <= 10000
+        && data.currentDateStr is string && data.currentDateStr.size() >= 6 && data.currentDateStr.size() <= 20
+        && (!('lastProcessedIso' in data) || (data.lastProcessedIso is string && data.lastProcessedIso.size() <= 20))
+        && data.seed is int && data.seed >= 0 && data.seed <= 999999999
+        && data.strategy is string && data.strategy in ['multifactor', 'breakout', 'meanrev', 'sector']
+        && data.scenario is string && data.scenario in ['live_daily', 'real_60', 'real_120', 'real_180', 'real_240', 'real_480']
+        && data.autoBot is bool
+        && data.stopLossPct is number && data.stopLossPct >= 1 && data.stopLossPct <= 50
+        && data.takeProfitPct is number && data.takeProfitPct >= 2 && data.takeProfitPct <= 200
+        && data.trailingStopPct is number && data.trailingStopPct >= 1 && data.trailingStopPct <= 50
+        && data.maxStockWeightPct is number && data.maxStockWeightPct >= 5 && data.maxStockWeightPct <= 100
+        && data.maxPositions is int && data.maxPositions >= 1 && data.maxPositions <= 20
+        && data.feeRate is number && data.feeRate >= 0 && data.feeRate <= 0.05
+        && (!('cashYieldPct' in data) || (data.cashYieldPct is number && data.cashYieldPct >= 0 && data.cashYieldPct <= 15))
+        && (!('totalCashYield' in data) || (data.totalCashYield is number && data.totalCashYield >= 0 && data.totalCashYield <= 100000000000))
+        && data.regimeFilter is bool
+        && data.peakNav is number && data.peakNav >= 0 && data.peakNav <= 1000000000000
+        && data.tradeIdCounter is int && data.tradeIdCounter >= 1 && data.tradeIdCounter <= 1000000
+        && data.holdingsJson is string && data.holdingsJson.size() >= 2 && data.holdingsJson.size() <= 50000
+        && (!('latestCommentary' in data) || (data.latestCommentary is string && data.latestCommentary.size() <= 2000))
+        && data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 40;
+    }
+
+    function isValidTrade(data) {
+      return data.keys().hasAll([
+          'ownerId', 'portfolioId', 'seqId', 'day', 'dateStr', 'sym',
+          'side', 'source', 'qty', 'price', 'gross', 'fee', 'tax',
+          'reason', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'portfolioId', 'seqId', 'day', 'dateStr', 'sym',
+          'side', 'source', 'qty', 'price', 'gross', 'fee', 'tax',
+          'realizedPnL', 'realizedPct', 'reason', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.portfolioId is string && data.portfolioId.size() >= 1 && data.portfolioId.size() <= 128
+        && data.seqId is int && data.seqId >= 1 && data.seqId <= 1000000
+        && data.day is int && data.day >= 0 && data.day <= 10000
+        && data.dateStr is string && data.dateStr.size() >= 6 && data.dateStr.size() <= 20
+        && data.sym is string && data.sym.matches('^[A-Z0-9]{2,10}$')
+        && data.side is string && data.side in ['BUY', 'SELL']
+        && data.source is string && data.source in ['BOT', 'TAY']
+        && data.qty is int && data.qty >= 100 && data.qty <= 100000000 && (data.qty % 100) == 0
+        && data.price is number && data.price > 0 && data.price <= 100000000
+        && data.gross is number && data.gross >= 0 && data.gross <= 1000000000000
+        && data.fee is number && data.fee >= 0 && data.fee <= 10000000000
+        && data.tax is number && data.tax >= 0 && data.tax <= 10000000000
+        && (!('realizedPnL' in data) || (data.realizedPnL is number && data.realizedPnL >= -1000000000000 && data.realizedPnL <= 1000000000000))
+        && (!('realizedPct' in data) || (data.realizedPct is number && data.realizedPct >= -1000 && data.realizedPct <= 10000))
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300
+        && data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 40;
+    }
+
+    function isValidDailyLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'portfolioId', 'day', 'dateStr', 'vnIndex', 'vnChgPct',
+          'cash', 'stockValue', 'nav', 'dailyPnL', 'dailyPct', 'cumPnL',
+          'cumPct', 'drawdownPct', 'tradesCount', 'exposurePct', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'portfolioId', 'day', 'dateStr', 'vnIndex', 'vnChgPct',
+          'cash', 'stockValue', 'nav', 'dailyPnL', 'dailyPct', 'cumPnL',
+          'cumPct', 'drawdownPct', 'tradesCount', 'exposurePct', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.portfolioId is string && data.portfolioId.size() >= 1 && data.portfolioId.size() <= 128
+        && data.day is int && data.day >= 0 && data.day <= 10000
+        && data.dateStr is string && data.dateStr.size() >= 6 && data.dateStr.size() <= 20
+        && data.vnIndex is number && data.vnIndex > 0 && data.vnIndex <= 100000
+        && data.vnChgPct is number && data.vnChgPct >= -100 && data.vnChgPct <= 100
+        && data.cash is number && data.cash >= 0 && data.cash <= 1000000000000
+        && data.stockValue is number && data.stockValue >= 0 && data.stockValue <= 1000000000000
+        && data.nav is number && data.nav >= 0 && data.nav <= 1000000000000
+        && data.dailyPnL is number && data.dailyPnL >= -1000000000000 && data.dailyPnL <= 1000000000000
+        && data.dailyPct is number && data.dailyPct >= -100 && data.dailyPct <= 1000
+        && data.cumPnL is number && data.cumPnL >= -1000000000000 && data.cumPnL <= 1000000000000
+        && data.cumPct is number && data.cumPct >= -100 && data.cumPct <= 100000
+        && data.drawdownPct is number && data.drawdownPct >= -100 && data.drawdownPct <= 1
+        && data.tradesCount is int && data.tradesCount >= 0 && data.tradesCount <= 1000
+        && data.exposurePct is number && data.exposurePct >= 0 && data.exposurePct <= 100.5
+        && data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 40;
+    }
+
+    match /portfolios/{portfolioId} {
+      allow get: if isOwner(portfolioId) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(portfolioId)
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidPortfolio(request.resource.data);
+      allow update: if isOwner(portfolioId)
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidPortfolio(request.resource.data);
+      allow delete: if isOwner(portfolioId) && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /trades/{tradeId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.portfolioId == request.auth.uid
+        && isValidTrade(request.resource.data)
+        && tradeId == request.auth.uid + '_t_' + string(request.resource.data.seqId);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'portfolioId', 'seqId', 'createdAt'])
+        && isValidTrade(request.resource.data)
+        && tradeId == request.auth.uid + '_t_' + string(resource.data.seqId);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    function isValidIntradayPortfolio(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'initialCapital', 'cash', 'stockValue', 'nav', 'peakNav',
+          'totalCashYield', 'autoBot', 'scanIntervalSec', 'stopLossPct', 'takeProfitPct',
+          'trailingStopPct', 'maxStockWeightPct', 'maxPositions', 'minBuyScore', 'feeRate',
+          'cashYieldPct', 'strictTPlus', 'allowAfterHoursTest', 'regimeFilter',
+          'tradeIdCounter', 'snapshotCounter', 'holdingsJson', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'initialCapital', 'cash', 'stockValue', 'nav', 'peakNav',
+          'totalCashYield', 'lastYieldIso', 'autoBot', 'scanIntervalSec', 'stopLossPct',
+          'takeProfitPct', 'trailingStopPct', 'maxStockWeightPct', 'maxPositions',
+          'minBuyScore', 'feeRate', 'cashYieldPct', 'strictTPlus', 'allowAfterHoursTest',
+          'regimeFilter', 'tradeIdCounter', 'snapshotCounter', 'holdingsJson',
+          'latestCommentary', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.initialCapital is number && data.initialCapital >= 10000000 && data.initialCapital <= 100000000000
+        && data.cash is number && data.cash >= 0 && data.cash <= 1000000000000
+        && data.stockValue is number && data.stockValue >= 0 && data.stockValue <= 1000000000000
+        && data.nav is number && data.nav >= 0 && data.nav <= 1000000000000
+        && data.peakNav is number && data.peakNav >= 0 && data.peakNav <= 1000000000000
+        && data.totalCashYield is number && data.totalCashYield >= 0 && data.totalCashYield <= 100000000000
+        && (!('lastYieldIso' in data) || (data.lastYieldIso is string && data.lastYieldIso.size() <= 20))
+        && data.autoBot is bool
+        && data.scanIntervalSec is int && data.scanIntervalSec >= 10 && data.scanIntervalSec <= 600
+        && data.stopLossPct is number && data.stopLossPct >= 1 && data.stopLossPct <= 50
+        && data.takeProfitPct is number && data.takeProfitPct >= 2 && data.takeProfitPct <= 200
+        && data.trailingStopPct is number && data.trailingStopPct >= 1 && data.trailingStopPct <= 50
+        && data.maxStockWeightPct is number && data.maxStockWeightPct >= 5 && data.maxStockWeightPct <= 100
+        && data.maxPositions is int && data.maxPositions >= 1 && data.maxPositions <= 20
+        && data.minBuyScore is int && data.minBuyScore >= 40 && data.minBuyScore <= 95
+        && data.feeRate is number && data.feeRate >= 0 && data.feeRate <= 0.05
+        && data.cashYieldPct is number && data.cashYieldPct >= 0 && data.cashYieldPct <= 15
+        && data.strictTPlus is bool
+        && data.allowAfterHoursTest is bool
+        && data.regimeFilter is bool
+        && data.tradeIdCounter is int && data.tradeIdCounter >= 1 && data.tradeIdCounter <= 1000000
+        && data.snapshotCounter is int && data.snapshotCounter >= 1 && data.snapshotCounter <= 1000000
+        && data.holdingsJson is string && data.holdingsJson.size() >= 2 && data.holdingsJson.size() <= 50000
+        && (!('latestCommentary' in data) || (data.latestCommentary is string && data.latestCommentary.size() <= 2000))
+        && data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 40;
+    }
+
+    function isValidIntradayTrade(data) {
+      return data.keys().hasAll([
+          'ownerId', 'portfolioId', 'seqId', 'iso', 'dateStr', 'timeStr',
+          'sym', 'side', 'source', 'qty', 'price', 'gross', 'fee', 'tax',
+          'reason', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'portfolioId', 'seqId', 'iso', 'dateStr', 'timeStr',
+          'sym', 'side', 'source', 'qty', 'price', 'gross', 'fee', 'tax',
+          'realizedPnL', 'realizedPct', 'reason', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.portfolioId is string && data.portfolioId.size() >= 1 && data.portfolioId.size() <= 128
+        && data.seqId is int && data.seqId >= 1 && data.seqId <= 1000000
+        && data.iso is string && data.iso.size() >= 6 && data.iso.size() <= 20
+        && data.dateStr is string && data.dateStr.size() >= 6 && data.dateStr.size() <= 20
+        && data.timeStr is string && data.timeStr.size() >= 4 && data.timeStr.size() <= 20
+        && data.sym is string && data.sym.matches('^[A-Z0-9]{2,10}$')
+        && data.side is string && data.side in ['BUY', 'SELL']
+        && data.source is string && data.source in ['BOT', 'TAY']
+        && data.qty is int && data.qty >= 100 && data.qty <= 100000000 && (data.qty % 100) == 0
+        && data.price is number && data.price > 0 && data.price <= 100000000
+        && data.gross is number && data.gross >= 0 && data.gross <= 1000000000000
+        && data.fee is number && data.fee >= 0 && data.fee <= 10000000000
+        && data.tax is number && data.tax >= 0 && data.tax <= 10000000000
+        && (!('realizedPnL' in data) || (data.realizedPnL is number && data.realizedPnL >= -1000000000000 && data.realizedPnL <= 1000000000000))
+        && (!('realizedPct' in data) || (data.realizedPct is number && data.realizedPct >= -1000 && data.realizedPct <= 10000))
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300
+        && data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 40;
+    }
+
+    function isValidIntradaySnapshot(data) {
+      return data.keys().hasAll([
+          'ownerId', 'portfolioId', 'seq', 'iso', 'dateStr', 'timeStr',
+          'vnIndex', 'vnChgPct', 'cash', 'stockValue', 'nav', 'cumPnL',
+          'cumPct', 'exposurePct', 'tradesCount', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'portfolioId', 'seq', 'iso', 'dateStr', 'timeStr',
+          'vnIndex', 'vnChgPct', 'cash', 'stockValue', 'nav', 'cumPnL',
+          'cumPct', 'exposurePct', 'tradesCount', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.portfolioId is string && data.portfolioId.size() >= 1 && data.portfolioId.size() <= 128
+        && data.seq is int && data.seq >= 1 && data.seq <= 1000000
+        && data.iso is string && data.iso.size() >= 6 && data.iso.size() <= 20
+        && data.dateStr is string && data.dateStr.size() >= 6 && data.dateStr.size() <= 20
+        && data.timeStr is string && data.timeStr.size() >= 4 && data.timeStr.size() <= 20
+        && data.vnIndex is number && data.vnIndex >= 0 && data.vnIndex <= 100000
+        && data.vnChgPct is number && data.vnChgPct >= -100 && data.vnChgPct <= 100
+        && data.cash is number && data.cash >= 0 && data.cash <= 1000000000000
+        && data.stockValue is number && data.stockValue >= 0 && data.stockValue <= 1000000000000
+        && data.nav is number && data.nav >= 0 && data.nav <= 1000000000000
+        && data.cumPnL is number && data.cumPnL >= -1000000000000 && data.cumPnL <= 1000000000000
+        && data.cumPct is number && data.cumPct >= -100 && data.cumPct <= 100000
+        && data.exposurePct is number && data.exposurePct >= 0 && data.exposurePct <= 100.5
+        && data.tradesCount is int && data.tradesCount >= 0 && data.tradesCount <= 1000
+        && data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 40;
+    }
+
+    match /dailyLogs/{logId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.portfolioId == request.auth.uid
+        && isValidDailyLog(request.resource.data)
+        && logId == request.auth.uid + '_d_' + string(request.resource.data.day);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'portfolioId', 'day', 'createdAt'])
+        && isValidDailyLog(request.resource.data)
+        && logId == request.auth.uid + '_d_' + string(resource.data.day);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /intradayPortfolios/{portfolioId} {
+      allow get: if isOwner(portfolioId) && (resource == null || resource.data.ownerId == request.auth.uid);
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(portfolioId)
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidIntradayPortfolio(request.resource.data);
+      allow update: if isOwner(portfolioId)
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId'])
+        && isValidIntradayPortfolio(request.resource.data);
+      allow delete: if isOwner(portfolioId) && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /intradayTrades/{tradeId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.portfolioId == request.auth.uid
+        && isValidIntradayTrade(request.resource.data)
+        && tradeId == request.auth.uid + '_it_' + string(request.resource.data.seqId);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'portfolioId', 'seqId', 'createdAt'])
+        && isValidIntradayTrade(request.resource.data)
+        && tradeId == request.auth.uid + '_it_' + string(resource.data.seqId);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /intradaySnapshots/{snapId} {
+      allow get, list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.portfolioId == request.auth.uid
+        && isValidIntradaySnapshot(request.resource.data)
+        && snapId == request.auth.uid + '_is_' + string(request.resource.data.seq);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'portfolioId', 'seq', 'createdAt'])
+        && isValidIntradaySnapshot(request.resource.data)
+        && snapId == request.auth.uid + '_is_' + string(resource.data.seq);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

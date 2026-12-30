@@ -1,0 +1,476 @@
+{
+  "entities": {
+    "Portfolio": {
+      "title": "Demo Trading Portfolio",
+      "description": "User's Vietnamese stock demo trading account configuration, cash balance, and current open holdings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the portfolio owner.",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the demo trading account.",
+          "maxLength": 80
+        },
+        "initialCapital": {
+          "type": "number",
+          "description": "Initial starting capital in VND."
+        },
+        "cash": {
+          "type": "number",
+          "description": "Available cash balance in VND."
+        },
+        "stockValue": {
+          "type": "number",
+          "description": "Current market value of held stocks in VND."
+        },
+        "nav": {
+          "type": "number",
+          "description": "Total Net Asset Value (cash + stockValue) in VND."
+        },
+        "dayIndex": {
+          "type": "number",
+          "description": "Current simulated trading session number."
+        },
+        "currentDateStr": {
+          "type": "string",
+          "description": "Formatted trading session date (DD/MM/YYYY).",
+          "maxLength": 20
+        },
+        "lastProcessedIso": {
+          "type": "string",
+          "description": "ISO date (YYYY-MM-DD) of the latest real HOSE trading session processed by the Bot.",
+          "maxLength": 20
+        },
+        "seed": {
+          "type": "number",
+          "description": "Deterministic market generator seed for session replay."
+        },
+        "strategy": {
+          "type": "string",
+          "description": "Selected automated bot strategy.",
+          "maxLength": 32
+        },
+        "scenario": {
+          "type": "string",
+          "description": "Selected market regime scenario.",
+          "maxLength": 32
+        },
+        "autoBot": {
+          "type": "boolean",
+          "description": "Whether automated bot trading is enabled."
+        },
+        "stopLossPct": {
+          "type": "number",
+          "description": "Hard stop-loss threshold percentage."
+        },
+        "takeProfitPct": {
+          "type": "number",
+          "description": "Target take-profit threshold percentage."
+        },
+        "trailingStopPct": {
+          "type": "number",
+          "description": "Trailing stop drawdown percentage from peak."
+        },
+        "maxStockWeightPct": {
+          "type": "number",
+          "description": "Maximum portfolio allocation percentage per ticker."
+        },
+        "maxPositions": {
+          "type": "number",
+          "description": "Maximum concurrent open stock positions."
+        },
+        "feeRate": {
+          "type": "number",
+          "description": "Brokerage fee rate per order side."
+        },
+        "cashYieldPct": {
+          "type": "number",
+          "description": "Annual idle cash yield percentage earned while holding cash."
+        },
+        "totalCashYield": {
+          "type": "number",
+          "description": "Cumulative idle cash interest accrued in VND."
+        },
+        "regimeFilter": {
+          "type": "boolean",
+          "description": "Whether VN-Index market regime exposure capping is enabled."
+        },
+        "peakNav": {
+          "type": "number",
+          "description": "Historical peak NAV for drawdown calculation."
+        },
+        "tradeIdCounter": {
+          "type": "number",
+          "description": "Next sequential trade order number."
+        },
+        "holdingsJson": {
+          "type": "string",
+          "description": "JSON-serialized open position lots and trailing stop levels.",
+          "maxLength": 50000
+        },
+        "latestCommentary": {
+          "type": "string",
+          "description": "Latest trading session summary text.",
+          "maxLength": 2000
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 timestamp of last save.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "initialCapital",
+        "cash",
+        "stockValue",
+        "nav",
+        "dayIndex",
+        "currentDateStr",
+        "seed",
+        "strategy",
+        "scenario",
+        "autoBot",
+        "stopLossPct",
+        "takeProfitPct",
+        "trailingStopPct",
+        "maxStockWeightPct",
+        "maxPositions",
+        "feeRate",
+        "regimeFilter",
+        "peakNav",
+        "tradeIdCounter",
+        "holdingsJson",
+        "updatedAt"
+      ]
+    },
+    "Trade": {
+      "title": "Executed Trade Order",
+      "description": "Individual executed buy or sell order with fees, Vietnam sell tax, realized PnL, and signal rationale.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the trade owner.",
+          "maxLength": 128
+        },
+        "portfolioId": {
+          "type": "string",
+          "description": "Associated portfolio document ID.",
+          "maxLength": 128
+        },
+        "seqId": {
+          "type": "number",
+          "description": "Sequential order number within the portfolio."
+        },
+        "day": {
+          "type": "number",
+          "description": "Simulated trading session index."
+        },
+        "dateStr": {
+          "type": "string",
+          "description": "Trading date formatted DD/MM/YYYY.",
+          "maxLength": 20
+        },
+        "sym": {
+          "type": "string",
+          "description": "Vietnamese stock ticker symbol.",
+          "maxLength": 10,
+          "pattern": "^[A-Z0-9]{2,10}$"
+        },
+        "side": {
+          "type": "string",
+          "description": "Order side: BUY or SELL.",
+          "maxLength": 4
+        },
+        "source": {
+          "type": "string",
+          "description": "Order origin: BOT or TAY.",
+          "maxLength": 10
+        },
+        "qty": {
+          "type": "number",
+          "description": "Share quantity (multiple of 100)."
+        },
+        "price": {
+          "type": "number",
+          "description": "Matched execution price in VND."
+        },
+        "gross": {
+          "type": "number",
+          "description": "Gross order value in VND."
+        },
+        "fee": {
+          "type": "number",
+          "description": "Brokerage fee in VND."
+        },
+        "tax": {
+          "type": "number",
+          "description": "Vietnam personal income tax on stock sale (0.1%) in VND."
+        },
+        "realizedPnL": {
+          "type": "number",
+          "description": "Realized profit/loss in VND for SELL orders (nullable for BUY)."
+        },
+        "realizedPct": {
+          "type": "number",
+          "description": "Realized return percentage for SELL orders (nullable for BUY)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Technical signal rationale or manual order note.",
+          "maxLength": 300
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "portfolioId",
+        "seqId",
+        "day",
+        "dateStr",
+        "sym",
+        "side",
+        "source",
+        "qty",
+        "price",
+        "gross",
+        "fee",
+        "tax",
+        "reason",
+        "createdAt"
+      ]
+    },
+    "DailyLog": {
+      "title": "Daily NAV & P&L Record",
+      "description": "End-of-day account valuation, daily profit/loss, cumulative return, and drawdown snapshot.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "maxLength": 128
+        },
+        "portfolioId": {
+          "type": "string",
+          "description": "Associated portfolio document ID.",
+          "maxLength": 128
+        },
+        "day": {
+          "type": "number",
+          "description": "Trading session day index."
+        },
+        "dateStr": {
+          "type": "string",
+          "description": "Trading date formatted DD/MM/YYYY.",
+          "maxLength": 20
+        },
+        "vnIndex": {
+          "type": "number",
+          "description": "VN-Index closing points."
+        },
+        "vnChgPct": {
+          "type": "number",
+          "description": "VN-Index daily percentage change."
+        },
+        "cash": {
+          "type": "number",
+          "description": "End-of-day cash balance in VND."
+        },
+        "stockValue": {
+          "type": "number",
+          "description": "End-of-day stock portfolio market value in VND."
+        },
+        "nav": {
+          "type": "number",
+          "description": "End-of-day total Net Asset Value in VND."
+        },
+        "dailyPnL": {
+          "type": "number",
+          "description": "Daily profit/loss in VND."
+        },
+        "dailyPct": {
+          "type": "number",
+          "description": "Daily return percentage."
+        },
+        "cumPnL": {
+          "type": "number",
+          "description": "Cumulative profit/loss vs initial capital in VND."
+        },
+        "cumPct": {
+          "type": "number",
+          "description": "Cumulative return percentage."
+        },
+        "drawdownPct": {
+          "type": "number",
+          "description": "Drawdown percentage from peak NAV."
+        },
+        "tradesCount": {
+          "type": "number",
+          "description": "Number of orders executed on this day."
+        },
+        "exposurePct": {
+          "type": "number",
+          "description": "Equity allocation percentage of NAV."
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 timestamp.",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "portfolioId",
+        "day",
+        "dateStr",
+        "vnIndex",
+        "vnChgPct",
+        "cash",
+        "stockValue",
+        "nav",
+        "dailyPnL",
+        "dailyPct",
+        "cumPnL",
+        "cumPct",
+        "drawdownPct",
+        "tradesCount",
+        "exposurePct",
+        "createdAt"
+      ]
+    },
+    "IntradayPortfolio": {
+      "title": "Real-Time Intraday Trading Portfolio",
+      "description": "Independent parallel live intraday Vietnamese stock account with order-book bot settings and open holdings.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 80 },
+        "initialCapital": { "type": "number" },
+        "cash": { "type": "number" },
+        "stockValue": { "type": "number" },
+        "nav": { "type": "number" },
+        "peakNav": { "type": "number" },
+        "totalCashYield": { "type": "number" },
+        "lastYieldIso": { "type": "string", "maxLength": 20 },
+        "autoBot": { "type": "boolean" },
+        "scanIntervalSec": { "type": "number" },
+        "stopLossPct": { "type": "number" },
+        "takeProfitPct": { "type": "number" },
+        "trailingStopPct": { "type": "number" },
+        "maxStockWeightPct": { "type": "number" },
+        "maxPositions": { "type": "number" },
+        "minBuyScore": { "type": "number" },
+        "feeRate": { "type": "number" },
+        "cashYieldPct": { "type": "number" },
+        "strictTPlus": { "type": "boolean" },
+        "allowAfterHoursTest": { "type": "boolean" },
+        "regimeFilter": { "type": "boolean" },
+        "tradeIdCounter": { "type": "number" },
+        "snapshotCounter": { "type": "number" },
+        "holdingsJson": { "type": "string", "maxLength": 50000 },
+        "latestCommentary": { "type": "string", "maxLength": 2000 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId", "name", "initialCapital", "cash", "stockValue", "nav", "peakNav",
+        "totalCashYield", "autoBot", "scanIntervalSec", "stopLossPct", "takeProfitPct",
+        "trailingStopPct", "maxStockWeightPct", "maxPositions", "minBuyScore", "feeRate",
+        "cashYieldPct", "strictTPlus", "allowAfterHoursTest", "regimeFilter",
+        "tradeIdCounter", "snapshotCounter", "holdingsJson", "updatedAt"
+      ]
+    },
+    "IntradayTrade": {
+      "title": "Real-Time Intraday Executed Order",
+      "description": "Timestamped intraday HOSE order filled against live order book best bid/ask.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "portfolioId": { "type": "string", "maxLength": 128 },
+        "seqId": { "type": "number" },
+        "iso": { "type": "string", "maxLength": 20 },
+        "dateStr": { "type": "string", "maxLength": 20 },
+        "timeStr": { "type": "string", "maxLength": 20 },
+        "sym": { "type": "string", "maxLength": 10, "pattern": "^[A-Z0-9]{2,10}$" },
+        "side": { "type": "string", "maxLength": 4 },
+        "source": { "type": "string", "maxLength": 10 },
+        "qty": { "type": "number" },
+        "price": { "type": "number" },
+        "gross": { "type": "number" },
+        "fee": { "type": "number" },
+        "tax": { "type": "number" },
+        "realizedPnL": { "type": "number" },
+        "realizedPct": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId", "portfolioId", "seqId", "iso", "dateStr", "timeStr",
+        "sym", "side", "source", "qty", "price", "gross", "fee", "tax", "reason", "createdAt"
+      ]
+    },
+    "IntradaySnapshot": {
+      "title": "Real-Time Intraday NAV Snapshot",
+      "description": "Intraday timestamped valuation point for live NAV vs VN-Index charting.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "portfolioId": { "type": "string", "maxLength": 128 },
+        "seq": { "type": "number" },
+        "iso": { "type": "string", "maxLength": 20 },
+        "dateStr": { "type": "string", "maxLength": 20 },
+        "timeStr": { "type": "string", "maxLength": 20 },
+        "vnIndex": { "type": "number" },
+        "vnChgPct": { "type": "number" },
+        "cash": { "type": "number" },
+        "stockValue": { "type": "number" },
+        "nav": { "type": "number" },
+        "cumPnL": { "type": "number" },
+        "cumPct": { "type": "number" },
+        "exposurePct": { "type": "number" },
+        "tradesCount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId", "portfolioId", "seq", "iso", "dateStr", "timeStr",
+        "vnIndex", "vnChgPct", "cash", "stockValue", "nav", "cumPnL",
+        "cumPct", "exposurePct", "tradesCount", "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/portfolios/{portfolioId}": {
+      "schema": "Portfolio",
+      "description": "Per-user Vietnamese stock demo portfolio state and strategy parameters."
+    },
+    "/trades/{tradeId}": {
+      "schema": "Trade",
+      "description": "Per-user buy and sell execution history."
+    },
+    "/dailyLogs/{logId}": {
+      "schema": "DailyLog",
+      "description": "Per-user daily NAV and P&L journal entries."
+    },
+    "/intradayPortfolios/{portfolioId}": {
+      "schema": "IntradayPortfolio",
+      "description": "Parallel per-user real-time intraday live portfolio state."
+    },
+    "/intradayTrades/{tradeId}": {
+      "schema": "IntradayTrade",
+      "description": "Parallel per-user real-time intraday execution log."
+    },
+    "/intradaySnapshots/{snapId}": {
+      "schema": "IntradaySnapshot",
+      "description": "Parallel per-user real-time intraday NAV curve snapshots."
+    }
+  }
+}

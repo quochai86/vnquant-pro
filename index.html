@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VNQuant Pro — Trade Demo &amp; Bot Chứng Khoán Việt Nam</title>
+  <meta name="description" content="Công cụ giao dịch chứng khoán demo và bot định lượng tự động hằng ngày cho thị trường chứng khoán Việt Nam (HOSE, T+2.5, 500 triệu VNĐ)." />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- AUTH FALLBACK BANNER (ONLY SHOWN IF POPUP BLOCKED / EMBEDDED IFRAME) -->
+    <div id="auth-fallback-banner" class="alert-banner hidden" role="alert">
+      <span id="auth-fallback-text">Cửa sổ đăng nhập bị chặn hoặc đang mở trong khung xem trước.</span>
+      <a id="auth-fallback-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
+        Open in Browser to Sign In
+      </a>
+    </div>
+
+    <!-- HEADER & CONTROLS -->
+    <header class="panel">
+      <div class="panel-header">
+        <div>
+          <div class="row-group">
+            <h1>VNQuant Pro — Live Trade Demo Chứng Khoán Việt Nam</h1>
+            <span id="regime-badge" class="badge">VN-INDEX: --</span>
+            <span id="source-badge" class="badge badge-up">● LIVE HOSE</span>
+          </div>
+          <p class="subtext">
+            100% Dữ liệu thật sàn HOSE (Giá Live &amp; Lịch sử) · Lô 100 cp · Thanh toán T+2.5 · Biên độ ±7% · Phí 0.15% + Thuế bán 0.1%
+          </p>
+        </div>
+
+        <div class="auth-bar">
+          <a href="/live" target="_blank" rel="noopener noreferrer" class="btn btn-live-link" title="Mở song song bản Live tự động giao dịch trong ngày">⚡ Bản LIVE Trong Ngày</a>
+          <span id="sync-status" class="badge muted">Chế độ dùng thử</span>
+          <button id="btn-save-cloud" class="btn btn-primary">Lưu tài khoản</button>
+          <button id="btn-google-signin" class="btn">Đăng nhập Google</button>
+          <div id="user-chip" class="user-chip hidden">
+            <img id="user-avatar" class="user-avatar hidden" alt="" />
+            <span id="user-name"></span>
+            <button id="btn-signout" class="btn" style="padding:2px 8px;border:none;background:transparent;">Thoát</button>
+          </div>
+          <button id="btn-theme" class="btn" title="Đổi giao diện Sáng / Tối">Sáng/Tối</button>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <div class="row-group">
+          <!-- LIVE DAILY CONTROLS -->
+          <div id="live-controls" class="row-group">
+            <button id="btn-refresh-live" class="btn btn-primary">↻ Cập nhật giá Live</button>
+            <button id="btn-settle-today" class="btn btn-success">⚡ Chốt phiên &amp; Chạy Bot hôm nay</button>
+            <span id="live-clock-pill" class="pill-info tabular-nums">
+              <span class="vn-up">●</span>
+              <span id="live-phase-label">Đang kết nối HOSE...</span>
+            </span>
+            <span id="live-breadth-pill" class="pill-info tabular-nums hidden"></span>
+          </div>
+
+          <!-- BACKTEST CONTROLS (HIDDEN IN LIVE DAILY MODE) -->
+          <div id="backtest-controls" class="row-group hidden">
+            <button id="btn-step-1" class="btn btn-primary">+1 Phiên</button>
+            <button id="btn-step-5" class="btn">+5 Phiên</button>
+            <button id="btn-step-20" class="btn">+20 Phiên</button>
+            <button id="btn-run-all" class="btn btn-success" title="Chạy hết các phiên lịch sử đến hôm nay">⚡ Chạy hết kỳ</button>
+            <button id="btn-play" class="btn">▶ Chạy Tự Động</button>
+            <select id="sel-speed" aria-label="Tốc độ mô phỏng">
+              <option value="1100">Chậm (1.1s/ngày)</option>
+              <option value="550" selected>Vừa (0.55s/ngày)</option>
+              <option value="220">Nhanh (0.22s/ngày)</option>
+            </select>
+          </div>
+
+          <span class="pill-info tabular-nums">
+            <span class="muted">Phiên:</span>
+            <strong id="hdr-session">Ngày 0</strong>
+            <span class="muted">|</span>
+            <span id="hdr-date">--/--/----</span>
+          </span>
+          <span class="pill-info tabular-nums">
+            <span class="muted">VN-Index:</span>
+            <strong id="hdr-vnindex">--</strong>
+            <strong id="hdr-vnindex-chg">--</strong>
+          </span>
+        </div>
+
+        <div class="row-group">
+          <label class="pill-info" style="cursor:pointer;user-select:none;">
+            <input id="chk-auto-bot" type="checkbox" checked />
+            <strong>Bot Tự Động Trade</strong>
+          </label>
+          <select id="sel-strategy-quick" aria-label="Chiến lược Bot">
+            <option value="multifactor">Bot: Đa Nhân Tố Quant (Khuyên dùng)</option>
+            <option value="breakout">Bot: Break Nền &amp; Dòng Tiền (O'Neil)</option>
+            <option value="meanrev">Bot: Bắt Đáy Đảo Chiều (RSI + BB)</option>
+            <option value="sector">Bot: Đánh Sóng Ngành Dẫn Dắt</option>
+          </select>
+          <select id="sel-scenario" aria-label="Chế độ giao dịch">
+            <option value="live_daily" selected>● LIVE Paper Trade Hằng Ngày (HOSE · 36 mã)</option>
+            <option value="real_60">Backtest Thật HOSE: 3 tháng (60 phiên)</option>
+            <option value="real_120">Backtest Thật HOSE: 6 tháng (120 phiên)</option>
+            <option value="real_180">Backtest Thật HOSE: 9 tháng (180 phiên)</option>
+            <option value="real_240">Backtest Thật HOSE: 1 năm (240 phiên)</option>
+            <option value="real_480">Backtest Thật HOSE: 2 năm (480 phiên · 2025–2026)</option>
+          </select>
+          <button id="btn-reset" class="btn btn-danger">↺ Khởi tạo lại</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- KPI CARDS -->
+    <section class="kpi-grid tabular-nums">
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Tổng Tài Sản (NAV)</span><span id="kpi-init-cap">Vốn 500tr</span></div>
+        <div id="kpi-nav" class="kpi-val">500,000,000 đ</div>
+        <div id="kpi-total-pnl" class="kpi-sub muted">0 đ (0.00%)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Lời / Lỗ Hôm Nay</span></div>
+        <div id="kpi-daily-pnl" class="kpi-val">0 đ</div>
+        <div id="kpi-daily-pct" class="kpi-sub muted">0.00% · Khởi tạo</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Tiền Mặt / Sức Mua</span><span id="kpi-exposure-pct">CP: 0%</span></div>
+        <div id="kpi-cash" class="kpi-val">500,000,000 đ</div>
+        <div id="kpi-stock-val" class="kpi-sub muted" style="font-weight:500;">Cổ phiếu: 0 đ (0 mã)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Hiệu Quả Chốt Lệnh</span></div>
+        <div id="kpi-winrate" class="kpi-val">--%</div>
+        <div id="kpi-pf" class="kpi-sub muted" style="font-weight:500;">0 lệnh chốt · PF: --</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Alpha vs VN-Index</span></div>
+        <div id="kpi-alpha" class="kpi-val">0.00%</div>
+        <div id="kpi-maxdd" class="kpi-sub muted" style="font-weight:500;">Max Drawdown: 0.00%</div>
+      </div>
+    </section>
+
+    <!-- NAVIGATION TABS -->
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn" data-tab="overview" data-active="true">Tổng quan &amp; Đường cong NAV</button>
+      <button class="tab-btn" data-tab="market">Bảng điện &amp; Biểu đồ Kỹ thuật</button>
+      <button class="tab-btn" data-tab="portfolio">Danh mục Nắm giữ (<span id="tab-pos-count" class="tabular-nums">0</span>)</button>
+      <button class="tab-btn" data-tab="trades">Bảng Lệnh Mua Bán (<span id="tab-trade-count" class="tabular-nums">0</span>)</button>
+      <button class="tab-btn" data-tab="daily">Nhật ký Lời/Lỗ Từng Ngày (<span id="tab-day-count" class="tabular-nums">1</span>)</button>
+      <button class="tab-btn" data-tab="strategy">Cấu hình Bot &amp; Backtest</button>
+    </nav>
+
+    <!-- TAB 1: OVERVIEW -->
+    <section id="panel-overview" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="grid-3">
+        <div class="panel">
+          <div class="panel-header" style="margin-bottom:10px;">
+            <div>
+              <h2>Đường Cong Tài Sản (NAV) vs VN-Index</h2>
+              <p class="subtext">So sánh trực tiếp tăng trưởng NAV danh mục với chỉ số VN-Index quy đổi cùng mức vốn gốc</p>
+            </div>
+            <div class="row-group" style="font-size:12px;">
+              <span><strong style="color:var(--chart-1);">●</strong> NAV Danh mục</span>
+              <span class="muted"><strong>---</strong> VN-Index</span>
+            </div>
+          </div>
+          <div class="chart-box">
+            <canvas id="canvas-equity"></canvas>
+            <div id="equity-tooltip" class="tooltip hidden tabular-nums"></div>
+          </div>
+        </div>
+
+        <div class="panel" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
+          <div>
+            <div class="panel-header" style="margin-bottom:8px;">
+              <h2>Nhận Định Chuyên Gia Hôm Nay</h2>
+              <span id="brief-date" class="subtext tabular-nums">--</span>
+            </div>
+            <div id="expert-commentary" class="info-box"></div>
+          </div>
+
+          <div style="border-top:1px solid var(--border-soft);padding-top:12px;">
+            <div class="panel-header" style="margin-bottom:8px;font-size:12px;">
+              <strong>Phân bổ Tài sản hiện tại</strong>
+              <span id="alloc-summary" class="muted tabular-nums">Tiền mặt 100%</span>
+            </div>
+            <div id="alloc-bars" style="display:flex;flex-direction:column;gap:8px;font-size:12px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-header" style="margin-bottom:10px;">
+            <h2>Lệnh Khớp Gần Nhất</h2>
+            <button data-goto="trades" class="btn" style="padding:4px 9px;">Xem toàn bộ bảng lệnh →</button>
+          </div>
+          <div id="recent-orders" style="display:flex;flex-direction:column;gap:8px;font-size:12px;"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header" style="margin-bottom:10px;">
+            <h2>Top Cổ Phiếu Điểm Quant Cao Nhất</h2>
+            <button data-goto="market" class="btn" style="padding:4px 9px;">Mở bảng điện &amp; biểu đồ →</button>
+          </div>
+          <div id="top-signals" style="display:flex;flex-direction:column;gap:7px;font-size:12px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MARKET SCANNER & CHART -->
+    <section id="panel-market" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="grid-3">
+        <div class="panel">
+          <div class="panel-header" style="margin-bottom:6px;">
+            <div class="row-group">
+              <h2 id="chart-title">FPT · CTCP FPT</h2>
+              <strong id="chart-price" class="tabular-nums">--</strong>
+              <strong id="chart-chg" class="tabular-nums" style="font-size:12px;">--</strong>
+              <span id="chart-score-badge" class="badge">Quant: --</span>
+            </div>
+            <span id="chart-ref-band" class="subtext tabular-nums">TC: --</span>
+          </div>
+
+          <div class="row-group muted tabular-nums" style="font-size:12px;margin-bottom:10px;">
+            <span id="ind-ma20">MA20: --</span>
+            <span id="ind-ma50">MA50: --</span>
+            <span id="ind-rsi">RSI(14): --</span>
+            <span id="ind-macd">MACD: --</span>
+            <span id="ind-vol">Vol/TB20: --</span>
+            <span id="ind-atr">ATR(14): --</span>
+          </div>
+
+          <div class="chart-box-tall">
+            <canvas id="canvas-stock"></canvas>
+            <div id="stock-tooltip" class="tooltip hidden tabular-nums"></div>
+          </div>
+
+          <div class="row-group muted" style="font-size:12px;margin-top:8px;">
+            <span><strong style="color:var(--chart-1);">―</strong> MA20</span>
+            <span><strong style="color:var(--chart-3);">―</strong> MA50</span>
+            <span><strong style="color:var(--chart-2);">▭</strong> Bollinger(20,2)</span>
+            <span>▲ Điểm Mua · ▼ Điểm Bán</span>
+          </div>
+        </div>
+
+        <div class="panel" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="panel-header">
+            <h2>Đặt Lệnh Thủ Công</h2>
+            <span id="manual-sym" class="badge">FPT</span>
+          </div>
+          <p class="subtext" style="margin:0;">
+            Đặt lệnh mua/bán bổ sung tại giá đóng cửa phiên hiện tại (lô chẵn 100 cp, tuân thủ T+2.5).
+          </p>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <button id="btn-side-buy" class="btn btn-success">MUA (BUY)</button>
+            <button id="btn-side-sell" class="btn">BÁN (SELL)</button>
+          </div>
+
+          <div class="info-box tabular-nums" style="display:flex;flex-direction:column;gap:6px;">
+            <div class="panel-header"><span class="muted">Giá khớp hiện tại:</span><strong id="manual-price">-- đ</strong></div>
+            <div class="panel-header"><span class="muted">Sức mua khả dụng:</span><strong id="manual-cash">-- đ</strong></div>
+            <div class="panel-header"><span class="muted">Đang giữ / Khả dụng bán:</span><strong id="manual-held">0 / 0 cp</strong></div>
+          </div>
+
+          <div class="field">
+            <label for="manual-qty">Khối lượng (bội số 100 cp):</label>
+            <input id="manual-qty" type="number" min="100" step="100" value="500" class="tabular-nums" />
+            <div class="row-group" style="margin-top:4px;">
+              <button class="btn manual-pct-btn" data-pct="0.25" style="padding:4px 9px;">25%</button>
+              <button class="btn manual-pct-btn" data-pct="0.5" style="padding:4px 9px;">50%</button>
+              <button class="btn manual-pct-btn" data-pct="1" style="padding:4px 9px;">Tối đa</button>
+            </div>
+          </div>
+
+          <div class="info-box tabular-nums" style="display:flex;flex-direction:column;gap:5px;">
+            <div class="panel-header"><span class="muted">Giá trị lệnh:</span><span id="manual-est-val">0 đ</span></div>
+            <div class="panel-header"><span class="muted">Phí + Thuế dự kiến:</span><span id="manual-est-fee">0 đ</span></div>
+            <div class="panel-header" style="border-top:1px solid var(--border-soft);padding-top:6px;">
+              <strong>Tổng thanh toán / thu về:</strong><strong id="manual-est-total">0 đ</strong>
+            </div>
+          </div>
+
+          <button id="btn-submit-manual" class="btn btn-primary" style="width:100%;padding:9px;">Xác Nhận Đặt Lệnh MUA</button>
+          <div id="manual-msg" style="font-size:12px;min-height:18px;"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header" style="margin-bottom:10px;">
+          <h2>Bảng Điện 36 Mã Đa Ngành HOSE &amp; Bộ Quét Tín Hiệu Kỹ Thuật</h2>
+          <select id="filter-sector">
+            <option value="ALL">Tất cả 12 nhóm ngành (36 mã)</option>
+            <option value="Ngân hàng">Ngân hàng (7)</option>
+            <option value="Chứng khoán">Chứng khoán (3)</option>
+            <option value="Công nghệ">Công nghệ (2)</option>
+            <option value="Bán lẻ">Bán lẻ (3)</option>
+            <option value="Thép">Thép (3)</option>
+            <option value="BĐS">Bất động sản (3)</option>
+            <option value="KCN">Khu công nghiệp (3)</option>
+            <option value="Dầu khí">Dầu khí &amp; Năng lượng (4)</option>
+            <option value="Điện & Nước">Điện &amp; Nước (2)</option>
+            <option value="Hóa chất">Hóa chất &amp; Phân bón (2)</option>
+            <option value="Cảng & Vận tải">Cảng biển &amp; Vận tải (2)</option>
+            <option value="Tiêu dùng & XK">Tiêu dùng &amp; Xuất khẩu (2)</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table class="tabular-nums" style="min-width:840px;">
+            <thead>
+              <tr>
+                <th>Mã CP</th>
+                <th>Ngành</th>
+                <th class="text-right">Tham chiếu</th>
+                <th class="text-right">Giá khớp</th>
+                <th class="text-right">% Ngày</th>
+                <th class="text-right">KL (nghìn)</th>
+                <th class="text-right">Vol/TB20</th>
+                <th class="text-right">RSI(14)</th>
+                <th class="text-right">MACD Hist</th>
+                <th class="text-right">Điểm Quant</th>
+                <th>Tín hiệu Bot</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-market"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PORTFOLIO -->
+    <section id="panel-portfolio" class="hidden">
+      <div class="panel">
+        <div class="panel-header" style="margin-bottom:12px;">
+          <div>
+            <h2>Danh Mục Cổ Phiếu Đang Nắm Giữ</h2>
+            <p class="subtext">Theo dõi sát hàng khả dụng T+2.5, giá vốn trung bình đã gồm phí mua và ngưỡng cắt lỗ/chặn lãi tự động.</p>
+          </div>
+          <div id="portfolio-totals" class="tabular-nums" style="font-size:12px;"></div>
+        </div>
+        <div class="table-wrap">
+          <table class="tabular-nums" style="min-width:900px;">
+            <thead>
+              <tr>
+                <th>Mã CP</th>
+                <th class="text-right">Tổng SL</th>
+                <th class="text-right">Khả dụng (T+2.5)</th>
+                <th class="text-right">Chờ về</th>
+                <th class="text-right">Giá vốn TB</th>
+                <th class="text-right">Giá hiện tại</th>
+                <th class="text-right">Giá trị TT</th>
+                <th class="text-right">Lời/Lỗ tạm tính</th>
+                <th class="text-right">Cắt lỗ / Chặn lãi</th>
+                <th class="text-right">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-portfolio"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: TRADES -->
+    <section id="panel-trades" class="hidden">
+      <div class="panel" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="panel-header">
+          <div>
+            <h2>Bảng Lệnh Mua Bán Chi Tiết</h2>
+            <p class="subtext">Lưu trữ toàn bộ lệnh khớp kèm phí môi giới, thuế TNCN bán 0.1%, lãi/lỗ thực hiện (FIFO) và lý do kỹ thuật.</p>
+          </div>
+          <div class="row-group">
+            <select id="filter-trade-side">
+              <option value="ALL">Tất cả lệnh</option>
+              <option value="BUY">Chỉ lệnh MUA</option>
+              <option value="SELL">Chỉ lệnh BÁN</option>
+            </select>
+            <input id="filter-trade-sym" type="text" placeholder="Lọc mã (VD: FPT)" style="width:130px;text-transform:uppercase;" />
+            <button id="btn-export-trades" class="btn">⬇ Xuất CSV Lệnh</button>
+          </div>
+        </div>
+        <div id="trade-summary-strip" class="info-box row-group tabular-nums" style="gap:18px;"></div>
+        <div class="table-wrap">
+          <table class="tabular-nums" style="min-width:960px;">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Ngày (Phiên)</th>
+                <th>Mã CP</th>
+                <th>Lệnh</th>
+                <th class="text-right">KL</th>
+                <th class="text-right">Giá khớp</th>
+                <th class="text-right">Giá trị GD</th>
+                <th class="text-right">Phí + Thuế</th>
+                <th class="text-right">Lãi/Lỗ thực hiện</th>
+                <th>Lý do tín hiệu / Phân tích</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-trades"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: DAILY P&L -->
+    <section id="panel-daily" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="panel">
+        <div class="panel-header" style="margin-bottom:10px;">
+          <div>
+            <h2>Biểu Đồ Lời / Lỗ Qua Từng Ngày Giao Dịch</h2>
+            <p class="subtext">Cột xanh thể hiện phiên tăng NAV, cột đỏ thể hiện phiên giảm NAV</p>
+          </div>
+          <button id="btn-export-daily" class="btn">⬇ Xuất CSV Nhật ký NAV</button>
+        </div>
+        <div class="chart-box-sm">
+          <canvas id="canvas-daily-pnl"></canvas>
+          <div id="daily-tooltip" class="tooltip hidden tabular-nums"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header" style="margin-bottom:10px;">
+          <h2>Bảng Nhật Ký Lời / Lỗ Từng Ngày (Daily NAV Journal)</h2>
+          <span class="subtext">Mới nhất hiển thị trên cùng</span>
+        </div>
+        <div class="table-wrap">
+          <table class="tabular-nums" style="min-width:940px;">
+            <thead>
+              <tr>
+                <th>Phiên / Ngày</th>
+                <th class="text-right">VN-Index</th>
+                <th class="text-right">Tiền mặt</th>
+                <th class="text-right">Giá trị CP</th>
+                <th class="text-right">Tỷ trọng CP</th>
+                <th class="text-right">Tổng NAV</th>
+                <th class="text-right">Lời/Lỗ Ngày (VNĐ)</th>
+                <th class="text-right">% Ngày</th>
+                <th class="text-right">Lũy kế vs Vốn</th>
+                <th class="text-right">Drawdown</th>
+                <th class="text-right">Số lệnh</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-daily"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: STRATEGY & BACKTEST -->
+    <section id="panel-strategy" class="hidden">
+      <div class="grid-2">
+        <div class="panel" style="display:flex;flex-direction:column;gap:14px;">
+          <div>
+            <h2>Cấu Hình Vốn, Chiến Lược &amp; Quản Trị Rủi Ro</h2>
+            <p class="subtext">Điều chỉnh tham số thực chiến, áp dụng vào tài khoản hoặc chạy Backtest 120 phiên.</p>
+          </div>
+
+          <div class="form-grid">
+            <div class="field span-2">
+              <label for="cfg-capital">Vốn khởi điểm (VNĐ)</label>
+              <div class="row-group">
+                <input id="cfg-capital" type="number" step="10000000" min="10000000" value="500000000" style="flex:1;min-width:150px;" class="tabular-nums" />
+                <button class="btn cap-preset" data-val="100000000">100tr</button>
+                <button class="btn cap-preset" data-val="500000000">500tr</button>
+                <button class="btn cap-preset" data-val="1000000000">1 tỷ</button>
+                <button class="btn cap-preset" data-val="2000000000">2 tỷ</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="cfg-sl">Cắt lỗ cứng Stop-Loss (%)</label>
+              <input id="cfg-sl" type="number" step="0.5" min="2" max="20" value="7" class="tabular-nums" />
+            </div>
+            <div class="field">
+              <label for="cfg-tp">Chốt lời mục tiêu Take-Profit (%)</label>
+              <input id="cfg-tp" type="number" step="1" min="5" max="60" value="18" class="tabular-nums" />
+            </div>
+            <div class="field">
+              <label for="cfg-trail">Trailing Stop khi lãi ≥ 8% (%)</label>
+              <input id="cfg-trail" type="number" step="0.5" min="2" max="15" value="5.5" class="tabular-nums" />
+            </div>
+            <div class="field">
+              <label for="cfg-max-weight">Tỷ trọng tối đa / 1 mã (% NAV)</label>
+              <input id="cfg-max-weight" type="number" step="5" min="10" max="50" value="22" class="tabular-nums" />
+            </div>
+            <div class="field">
+              <label for="cfg-max-pos">Số mã nắm giữ tối đa</label>
+              <input id="cfg-max-pos" type="number" step="1" min="1" max="10" value="5" class="tabular-nums" />
+            </div>
+            <div class="field">
+              <label for="cfg-fee">Phí môi giới (% mỗi chiều)</label>
+              <input id="cfg-fee" type="number" step="0.01" min="0" max="0.5" value="0.15" class="tabular-nums" />
+            </div>
+            <div class="field">
+              <label for="cfg-cash-yield">Lãi tiền mặt nhàn rỗi (%/năm · đặt 0 để tắt)</label>
+              <input id="cfg-cash-yield" type="number" step="0.5" min="0" max="15" value="4.0" class="tabular-nums" />
+            </div>
+            <div class="field span-2">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--fg);font-weight:500;">
+                <input id="cfg-regime-filter" type="checkbox" checked />
+                <span>Bật Bộ lọc Thị trường chung VN-Index &amp; Độ rộng (đứng ngoài 100% tiền mặt khi Downtrend)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="row-group" style="border-top:1px solid var(--border-soft);padding-top:12px;">
+            <button id="btn-apply-cfg" class="btn btn-primary">Áp Dụng &amp; Khởi Tạo Lại Vốn</button>
+            <button id="btn-fast-backtest" class="btn">⚡ Chạy Backtest 2 Năm Thật (480 phiên · 2025–2026)</button>
+          </div>
+          <div id="cfg-status" class="vn-up" style="font-size:12px;min-height:18px;"></div>
+        </div>
+
+        <div class="panel" style="display:flex;flex-direction:column;gap:12px;">
+          <div>
+            <h2>Triết Lý Giao Dịch &amp; Dữ Liệu Lịch Sử Thực Tế</h2>
+            <p class="subtext">Quản trị kỷ luật như quỹ chuyên nghiệp và hỗ trợ nạp dữ liệu CSV sàn HOSE/HNX</p>
+          </div>
+
+          <div class="info-box">
+            <strong>1. Đa Nhân Tố Quant (Multi-Factor):</strong> Chấm điểm 0–100 mỗi mã dựa trên Xu hướng (MA20/MA50), Động lượng (MACD + RSI 48–68), Dòng tiền tổ chức (Vol &gt; 1.35x TB20) và Sức mạnh tương đối RS vượt trội VN-Index.
+          </div>
+          <div class="info-box">
+            <strong>2. Quản trị Rủi ro &amp; T+2.5:</strong> Giới hạn tỷ trọng tối đa mỗi mã, cắt lỗ cứng kỷ luật khi hàng về chạm -7%, và tự động kéo Trailing Stop khóa lãi khi cổ phiếu bứt phá mạnh.
+          </div>
+          <div class="info-box">
+            <strong>3. Lưu trữ tài khoản cá nhân:</strong> Đăng nhập Google để tự động lưu toàn bộ danh mục, lịch sử mua/bán và nhật ký lời lỗ từng ngày của anh giữa các thiết bị.
+          </div>
+
+          <div style="border-top:1px solid var(--border-soft);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+            <strong style="font-size:12px;">Nhập dữ liệu lịch sử thực tế (CSV: Date,Symbol,Open,High,Low,Close,Volume)</strong>
+            <div class="row-group">
+              <input id="input-csv" type="file" accept=".csv" style="font-size:12px;" />
+              <button id="btn-download-sample-csv" class="btn">Tải file CSV mẫu</button>
+            </div>
+            <div id="csv-status" class="subtext"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

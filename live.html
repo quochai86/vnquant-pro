@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VNQuant LIVE — Trade Thực Tế Trong Ngày (HOSE Real-Time)</title>
+  <meta name="description" content="Bản LIVE giao dịch tự động theo thị trường thực tế trong ngày (HOSE 36 mã · Sổ lệnh 3 bước giá Real-Time · chạy song song bản EOD)." />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- AUTH FALLBACK BANNER -->
+    <div id="auth-fallback-banner" class="alert-banner hidden" role="alert">
+      <span id="auth-fallback-text">Cửa sổ đăng nhập bị chặn hoặc đang mở trong khung xem trước.</span>
+      <a id="auth-fallback-link" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
+        Open in Browser to Sign In
+      </a>
+    </div>
+
+    <!-- HEADER & LIVE CONTROLS -->
+    <header class="panel">
+      <div class="panel-header">
+        <div>
+          <div class="row-group">
+            <h1>VNQuant LIVE — Giao Dịch Thực Tế Trong Ngày (HOSE Real-Time)</h1>
+            <span id="live-status-badge" class="badge badge-up">
+              <span id="live-pulse" class="pulse-dot"></span>
+              <span id="live-phase-text">Đang kết nối HOSE...</span>
+            </span>
+            <span id="live-provider-badge" class="badge muted">36 mã · Sổ lệnh 3 bước giá</span>
+          </div>
+          <p class="subtext">
+            Tài khoản LIVE độc lập chạy song song bản EOD · Quét sổ lệnh thực tế (Mua khớp giá Bán 1 · Bán khớp giá Mua 1 · T+2.5 HOSE · Phí 0.15% + Thuế 0.1%)
+          </p>
+        </div>
+
+        <div class="auth-bar">
+          <a href="/" target="_blank" rel="noopener noreferrer" class="btn" title="Mở song song bản EOD &amp; Backtest 2 năm">📊 Bản EOD &amp; Backtest</a>
+          <span id="sync-status" class="badge muted">Chế độ dùng thử</span>
+          <button id="btn-save-cloud" class="btn btn-primary">Lưu tài khoản LIVE</button>
+          <button id="btn-google-signin" class="btn">Đăng nhập Google</button>
+          <div id="user-chip" class="user-chip hidden">
+            <img id="user-avatar" class="user-avatar hidden" alt="" />
+            <span id="user-name"></span>
+            <button id="btn-signout" class="btn" style="padding:2px 8px;border:none;background:transparent;">Thoát</button>
+          </div>
+          <button id="btn-theme" class="btn" title="Đổi giao diện Sáng / Tối">Sáng/Tối</button>
+        </div>
+      </div>
+
+      <div class="controls-bar">
+        <div class="row-group">
+          <button id="btn-scan-now" class="btn btn-success">⚡ Quét &amp; Khớp Lệnh Ngay</button>
+          <button id="btn-refresh-book" class="btn btn-primary">↻ Cập nhật Sổ Lệnh</button>
+          <label class="pill-info" style="cursor:pointer;">
+            <input type="checkbox" id="chk-live-bot" checked />
+            <span>Auto-Bot Trong Ngày</span>
+          </label>
+          <select id="sel-scan-interval" aria-label="Chu kỳ quét Bot">
+            <option value="15">Quét mỗi 15 giây</option>
+            <option value="30" selected>Quét mỗi 30 giây</option>
+            <option value="60">Quét mỗi 1 phút</option>
+            <option value="300">Quét mỗi 5 phút</option>
+          </select>
+          <span class="pill-info tabular-nums">
+            <span class="muted">Giờ VN:</span>
+            <strong id="hdr-vn-clock">--:--:--</strong>
+          </span>
+          <span id="hdr-breadth-pill" class="pill-info tabular-nums hidden"></span>
+        </div>
+
+        <div class="row-group">
+          <span id="hdr-countdown" class="pill-info tabular-nums muted">Quét tiếp: --s</span>
+          <button id="btn-reset-live" class="btn">↺ Reset 500tr</button>
+        </div>
+      </div>
+
+      <div id="live-commentary" class="commentary-strip">
+        Đang kết nối sổ lệnh HOSE trực tuyến (36 mã đa ngành)...
+      </div>
+    </header>
+
+    <!-- SIDE-BY-SIDE COMPARISON STRIP (LIVE INTRADAY vs EOD ACCOUNT) -->
+    <section class="compare-strip" aria-label="So sánh song song 2 tài khoản">
+      <div class="compare-card active-live">
+        <div>
+          <div style="font-weight:700;" class="vn-up">⚡ Tài Khoản #1: LIVE Trong Ngày (Đang mở)</div>
+          <div class="muted" id="cmp-live-meta">Khớp sổ lệnh trực tiếp 9:00–14:45 · 36 mã HOSE</div>
+        </div>
+        <div class="text-right tabular-nums">
+          <div style="font-size:15px;font-weight:700;" id="cmp-live-nav">500.000.000 ₫</div>
+          <div id="cmp-live-pnl" class="muted">0 ₫ (0.00%)</div>
+        </div>
+      </div>
+      <div class="compare-card">
+        <div>
+          <div style="font-weight:700;">📊 Tài Khoản #2: Bản EOD Cuối Ngày (Song song)</div>
+          <div class="muted" id="cmp-eod-meta">Đăng nhập Google để đồng bộ &amp; so sánh trực tiếp</div>
+        </div>
+        <div class="text-right tabular-nums">
+          <div style="font-size:15px;font-weight:700;" id="cmp-eod-nav">--</div>
+          <div id="cmp-eod-pnl" class="muted">Mở bản EOD ở tab khác</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- KPI CARDS -->
+    <section class="kpi-grid" aria-label="Chỉ số tài khoản LIVE">
+      <div class="kpi-card">
+        <div class="kpi-label">Tổng Tài Sản LIVE (NAV)</div>
+        <div id="kpi-nav" class="kpi-value tabular-nums">500.000.000 ₫</div>
+        <div id="kpi-nav-sub" class="kpi-sub tabular-nums muted">Vốn ban đầu: 500.000.000 ₫</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Lãi / Lỗ Lũy Kế (Real-Time)</div>
+        <div id="kpi-cum" class="kpi-value tabular-nums">0 ₫</div>
+        <div id="kpi-cum-sub" class="kpi-sub tabular-nums muted">Tỷ suất: 0.00% · Max DD: 0.00%</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Tiền Mặt &amp; Cổ Phiếu</div>
+        <div id="kpi-cash" class="kpi-value tabular-nums">500.000.000 ₫</div>
+        <div id="kpi-stock-sub" class="kpi-sub tabular-nums muted">CP: 0 ₫ (0.0%) · 0/5 mã</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">VN-Index Live &amp; Độ Rộng</div>
+        <div id="kpi-vnindex" class="kpi-value tabular-nums">--</div>
+        <div id="kpi-vnindex-sub" class="kpi-sub tabular-nums muted">Đang tải độ rộng thị trường...</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Trạng Thái Bot &amp; Khớp Lệnh</div>
+        <div id="kpi-trades" class="kpi-value tabular-nums">0 lệnh</div>
+        <div id="kpi-regime-sub" class="kpi-sub muted">Chờ kết nối...</div>
+      </div>
+    </section>
+
+    <!-- TABS -->
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="overview">⚡ Radar Live &amp; Sổ Lệnh</button>
+      <button class="tab-btn" data-tab="board">📈 Bảng Điện Tử 36 Mã</button>
+      <button class="tab-btn" data-tab="portfolio">💼 Danh Mục &amp; Lệnh Khớp</button>
+      <button class="tab-btn" data-tab="config">⚙️ Cấu Hình Bot Live</button>
+    </nav>
+
+    <!-- TAB 1: OVERVIEW & RADAR LIVE -->
+    <section id="tab-overview" class="tab-content" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="grid-3">
+        <!-- LIVE INTRADAY NAV CHART -->
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>Diễn Biến Tài Sản LIVE vs VN-Index Trong Ngày</h2>
+              <p class="subtext">Cập nhật tự động theo thời gian thực · Đường xanh lá: Tài khoản LIVE (%) · Đường nét đứt: VN-Index (%)</p>
+            </div>
+            <span id="chart-points-badge" class="badge muted tabular-nums">0 điểm</span>
+          </div>
+          <div class="chart-box">
+            <canvas id="canvas-intraday"></canvas>
+          </div>
+        </div>
+
+        <!-- LIVE 3-LEVEL ORDER BOOK + MANUAL TICKET -->
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2 id="ob-title">Sổ Lệnh 3 Bước Giá · FPT</h2>
+              <p id="ob-sub" class="subtext">Chọn bất kỳ mã nào từ Bảng Điện Tử để đặt lệnh khớp giá thị trường live</p>
+            </div>
+            <select id="sel-ob-sym" aria-label="Chọn mã xem sổ lệnh"></select>
+          </div>
+
+          <div class="info-box tabular-nums" style="margin-bottom:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span>Giá khớp: <strong id="ob-last" style="font-size:15px;">--</strong> <span id="ob-chg">--</span></span>
+              <span>VWAP: <strong id="ob-vwap">--</strong></span>
+            </div>
+            <div style="display:flex;justify-content:space-between;margin-top:4px;font-size:11px;" class="muted">
+              <span>TC: <strong id="ob-ref" class="vn-ref">--</strong> · Trần: <strong id="ob-ceil" class="vn-ceil">--</strong> · Sàn: <strong id="ob-floor" class="vn-floor">--</strong></span>
+              <span>OBI Mua: <strong id="ob-obi">--%</strong></span>
+            </div>
+          </div>
+
+          <div class="orderbook-grid tabular-nums">
+            <div class="ob-col">
+              <div class="muted" style="font-size:11px;font-weight:700;">DƯ MUA (BID 1–3)</div>
+              <div id="ob-bids"></div>
+            </div>
+            <div class="ob-col">
+              <div class="muted" style="font-size:11px;font-weight:700;">DƯ BÁN (ASK 1–3)</div>
+              <div id="ob-asks"></div>
+            </div>
+          </div>
+
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-soft);display:flex;flex-direction:column;gap:8px;">
+            <div class="row-group">
+              <button id="btn-live-side-buy" class="btn btn-success" style="flex:1;">MUA (Khớp Bán 1)</button>
+              <button id="btn-live-side-sell" class="btn" style="flex:1;">BÁN (Khớp Mua 1)</button>
+            </div>
+            <div class="row-group">
+              <input id="live-manual-qty" type="number" min="100" step="100" value="1000" style="flex:1;" aria-label="Khối lượng đặt lệnh" />
+              <button class="btn live-pct-btn" data-pct="0.25">25%</button>
+              <button class="btn live-pct-btn" data-pct="0.5">50%</button>
+              <button class="btn live-pct-btn" data-pct="1">Max</button>
+            </div>
+            <div id="live-ticket-est" class="muted tabular-nums" style="font-size:11px;">Ước tính: --</div>
+            <button id="btn-submit-live-order" class="btn btn-primary" style="width:100%;">⚡ Khớp Lệnh Live Ngay</button>
+            <div id="live-order-msg" style="font-size:12px;min-height:16px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- BOT RADAR LOGS -->
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>📡 Radar Bot Intraday (Nhật Ký Quét Theo Giây)</h2>
+              <p class="subtext">Hiển thị mọi quyết định mua/bán hoặc lý do đứng ngoài của Bot theo từng nhịp quét thực tế</p>
+            </div>
+            <span id="radar-count-badge" class="badge muted tabular-nums">0 dòng</span>
+          </div>
+          <div id="radar-feed" class="radar-feed">
+            <div class="muted" style="padding:12px;text-align:center;">Đang chờ chu kỳ quét đầu tiên...</div>
+          </div>
+        </div>
+
+        <!-- TOP INTRADAY SIGNALS -->
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>🔥 Top 10 Mã Khỏe Nhất Trong Phiên Hiện Tại</h2>
+              <p class="subtext">Xếp hạng theo Xu hướng ngày + VWAP + Áp lực Sổ lệnh (OBI) + Dòng tiền Ngoại</p>
+            </div>
+            <span id="top-regime-badge" class="badge muted">--</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Mã</th>
+                  <th class="text-right">Giá khớp</th>
+                  <th class="text-right">%</th>
+                  <th>OBI Mua</th>
+                  <th class="text-right">Điểm</th>
+                  <th>Tín hiệu</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-top-intraday"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: FULL 36-STOCK REAL-TIME ORDER BOOK BOARD -->
+    <section id="tab-board" class="tab-content hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Bảng Điện Tử Trực Tuyến HOSE — 36 Mã Đa Ngành (12 Nhóm Ngành)</h2>
+            <p class="subtext">Bấm vào bất kỳ mã nào để mở Sổ lệnh 3 bước giá và đặt lệnh trực tiếp · Giá tự động nháy xanh/đỏ theo nhịp khớp lệnh thật</p>
+          </div>
+          <div class="row-group">
+            <input id="live-search" type="text" placeholder="Tìm mã (VD: FPT, VCB...)" style="width:170px;" />
+            <select id="live-filter-sector" aria-label="Lọc theo nhóm ngành">
+              <option value="ALL">Tất cả 12 ngành (36 mã)</option>
+              <option value="Ngân hàng">Ngân hàng (7)</option>
+              <option value="Chứng khoán">Chứng khoán (3)</option>
+              <option value="Công nghệ">Công nghệ (2)</option>
+              <option value="Bán lẻ">Bán lẻ (3)</option>
+              <option value="Thép">Thép (3)</option>
+              <option value="BĐS">BĐS (3)</option>
+              <option value="KCN">Khu công nghiệp (3)</option>
+              <option value="Dầu khí">Dầu khí (3)</option>
+              <option value="Điện &amp; Nước">Điện &amp; Nước (3)</option>
+              <option value="Hóa chất">Hóa chất (2)</option>
+              <option value="Cảng &amp; Vận tải">Cảng &amp; Vận tải (2)</option>
+              <option value="Tiêu dùng &amp; XK">Tiêu dùng &amp; XK (2)</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Mã</th>
+                <th>Ngành</th>
+                <th class="text-right">TC</th>
+                <th class="text-right">Mua 1</th>
+                <th class="text-right">Khớp</th>
+                <th class="text-right">%</th>
+                <th class="text-right">Bán 1</th>
+                <th>Áp lực Mua (OBI)</th>
+                <th class="text-right">VWAP</th>
+                <th class="text-right">KL Khớp</th>
+                <th class="text-right">NN Ròng</th>
+                <th class="text-right">Điểm AI</th>
+                <th>Tín hiệu</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-live-board"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: PORTFOLIO & EXECUTED INTRADAY TRADES -->
+    <section id="tab-portfolio" class="tab-content hidden" style="display:flex;flex-direction:column;gap:14px;">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Danh Mục Cổ Phiếu Đang Nắm Giữ (Định Giá Real-Time)</h2>
+            <p class="subtext">Lãi/lỗ tạm tính nhảy trực tiếp mỗi 5 giây · Có nút Bán MP khớp ngay giá Mua 1 cho lô đã về T+2.5</p>
+          </div>
+          <span id="live-holdings-badge" class="badge muted tabular-nums">0 vị thế</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Mã</th>
+                <th class="text-right">Tổng KL</th>
+                <th class="text-right">Khả dụng / T+2.5</th>
+                <th class="text-right">Giá vốn TB</th>
+                <th class="text-right">Giá Live</th>
+                <th class="text-right">Giá trị TT</th>
+                <th class="text-right">Lãi/Lỗ tạm tính</th>
+                <th class="text-right">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-live-holdings"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Sổ Lệnh Khớp Thực Tế Trong Ngày</h2>
+            <p class="subtext">Ghi rõ giờ phút giây khớp lệnh (HH:MM:SS), giá thực khớp theo sổ lệnh, phí 0.15%, thuế bán 0.1% và lý do vào/ra</p>
+          </div>
+          <div class="row-group">
+            <span id="live-trade-summary" class="pill-info tabular-nums">0 lệnh</span>
+            <button id="btn-export-live-trades" class="btn">⬇ Xuất CSV Lệnh Live</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Ngày · Giờ VN</th>
+                <th>Mã</th>
+                <th>Lệnh</th>
+                <th>Nguồn</th>
+                <th class="text-right">KL</th>
+                <th class="text-right">Giá khớp</th>
+                <th class="text-right">Giá trị</th>
+                <th class="text-right">Phí &amp; Thuế</th>
+                <th class="text-right">Lãi/Lỗ chốt</th>
+                <th>Lý do tín hiệu</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-live-trades"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: INTRADAY BOT CONFIG -->
+    <section id="tab-config" class="tab-content hidden">
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <h2>Cấu Hình Bot Giao Dịch Thực Tế Trong Ngày</h2>
+            <p class="subtext">Hoàn toàn độc lập với cấu hình của bản EOD Cuối Ngày — thay đổi ở đây không ảnh hưởng tài khoản EOD</p>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="lcfg-capital">Vốn ban đầu LIVE (VNĐ)</label>
+            <input id="lcfg-capital" type="number" step="10000000" min="10000000" value="500000000" />
+          </div>
+          <div class="field">
+            <label for="lcfg-min-score">Ngưỡng điểm Intraday để Bot mua (40–95)</label>
+            <input id="lcfg-min-score" type="number" min="40" max="95" step="1" value="66" />
+          </div>
+          <div class="field">
+            <label for="lcfg-sl">Cắt lỗ Intraday tự động (%)</label>
+            <input id="lcfg-sl" type="number" min="1" max="30" step="0.5" value="4.5" />
+          </div>
+          <div class="field">
+            <label for="lcfg-tp">Chốt lời mục tiêu (%)</label>
+            <input id="lcfg-tp" type="number" min="2" max="100" step="0.5" value="12" />
+          </div>
+          <div class="field">
+            <label for="lcfg-trail">Trailing Stop bảo vệ lãi (%)</label>
+            <input id="lcfg-trail" type="number" min="1" max="20" step="0.5" value="3.5" />
+          </div>
+          <div class="field">
+            <label for="lcfg-weight">Tỷ trọng tối đa / 1 mã (%)</label>
+            <input id="lcfg-weight" type="number" min="5" max="100" step="1" value="22" />
+          </div>
+          <div class="field">
+            <label for="lcfg-maxpos">Số mã nắm giữ tối đa</label>
+            <input id="lcfg-maxpos" type="number" min="1" max="15" step="1" value="5" />
+          </div>
+          <div class="field">
+            <label for="lcfg-cash-yield">Lãi tiền mặt nhàn rỗi (%/năm)</label>
+            <input id="lcfg-cash-yield" type="number" min="0" max="15" step="0.5" value="4" />
+          </div>
+          <div class="field span-2">
+            <label class="row-group" style="cursor:pointer;">
+              <input id="lcfg-regime" type="checkbox" checked />
+              <span>Bật bộ lọc VN-Index &amp; Độ rộng thị trường (tự ngừng mua khi VN-Index gãy trend hoặc xả mạnh &lt; -1%)</span>
+            </label>
+          </div>
+          <div class="field span-2">
+            <label class="row-group" style="cursor:pointer;">
+              <input id="lcfg-strict-tplus" type="checkbox" checked />
+              <span>Áp dụng chuẩn thanh toán HOSE T+2.5 (bỏ tích nếu muốn thử nghiệm lướt T+0 trong ngày)</span>
+            </label>
+          </div>
+          <div class="field span-2">
+            <label class="row-group" style="cursor:pointer;">
+              <input id="lcfg-afterhours" type="checkbox" />
+              <span>Cho phép Bot khớp thử ngoài giờ giao dịch HOSE (hữu ích khi test buổi tối hoặc cuối tuần)</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="row-group" style="margin-top:14px;">
+          <button id="btn-apply-live-cfg" class="btn btn-primary">Lưu cấu hình (giữ danh mục hiện tại)</button>
+          <button id="btn-reset-live-cfg" class="btn">↺ Lưu &amp; Reset lại tài khoản LIVE từ đầu</button>
+        </div>
+        <div id="lcfg-status" class="muted" style="margin-top:8px;font-size:12px;"></div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="/src/live.js"></script>
+</body>
+</html>
